@@ -55,6 +55,11 @@
    - SQLite 中 `BigInteger` 主键不会自动递增，测试中需用 `@compiles(BigInteger, "sqlite")` 映射为 `INTEGER`；
    - macOS `/var` 到 `/private/var` 软链接会导致 `Path.resolve()` 与未 resolve 的 `tmp_path` 不一致，测试夹具必须对 `tmp_path` 做 `.resolve()`；
    - 闭源 `.so`（`rate_limiter.so`、`security_core.so`）仅在 Docker 镜像构建时下载，本地测试需在 `conftest.py` 为其注入替身。
+6. **`asyncmy 0.3.0` 默认禁用明文公钥获取导致 MySQL 8.4 报 `OperationalError(2061)`**：
+   - `asyncmy 0.3.0`（2026-12-09 发布）将 `allow_public_key_retrieval` 默认值改为 `False`，在内网非 TLS 连接默认启用 `caching_sha2_password` 的 MySQL 8.0+/8.4 时会直接报错退出。
+   - **重要差异**：`asyncmy 0.3.0` 顶层模块**未定义 `asyncmy.__version__`**，版本位于 `asyncmy.version.__version__` / `__VERSION__`；同时 `asyncmy 0.2.x` 与 Windows 后备驱动 `aiomysql` 不支持 `allow_public_key_retrieval` 关键字参数。
+   - 修复位于 `src/db/database.py::_get_connect_args()`：仅在 `mysql+asyncmy`（非 Windows）下优先通过 `inspect.signature` 探测（Cython 签名缺失或为 `**kwargs`/空签名时回退到 `asyncmy.version.__version__ >= (0, 3, 0)`）后按需注入 `"allow_public_key_retrieval": True`。
+   - 全仓所有 `create_async_engine` 入口（`_create_db_if_not_exists`、`create_db_engine_and_session`、`src/reset_mfa.py`、`src/reset_password.py`、`src/sql.py`、`src/jobs/database_maintenance.py`）均必须透传 `connect_args=_get_connect_args()`，防止首次建库/维护/运维脚本阶段漏传而继续触发 2061。
 
 ---
 

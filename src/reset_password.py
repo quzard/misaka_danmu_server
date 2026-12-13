@@ -18,7 +18,7 @@ sys.path.insert(0, str(project_root))
 from passlib.context import CryptContext
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from src.db.database import _get_db_url
+from src.db.database import _get_connect_args, _get_db_url
 from src.services.service_container import (
     close_database_service,
     get_database_service,
@@ -32,7 +32,7 @@ _pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 async def reset_password(username: str, password: str | None = None) -> bool:
     """通过数据库服务重置密码；未指定密码时生成随机密码。"""
     # 使用主程序的配置与 URL 构造，不猜测数据库类型或回退到 SQLite。
-    engine = create_async_engine(_get_db_url())
+    engine = create_async_engine(_get_db_url(), connect_args=_get_connect_args())
     session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     try:
         init_database_service(session_factory)

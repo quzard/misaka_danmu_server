@@ -15,6 +15,7 @@ from .database import (
     get_db_type,
     get_session_factory as get_db_session_factory,
     _get_db_url,
+    _get_connect_args,
     init_db_tables,
     close_db_engine,
     DatabaseStartupError,
@@ -45,6 +46,7 @@ __all__ = [
     'get_db_type',
     'get_db_session_factory',
     '_get_db_url',
+    '_get_connect_args',
     'init_db_tables',
     'close_db_engine',
     # 模型

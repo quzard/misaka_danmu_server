@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy import text, select
 
-from src.db import orm_models, _get_db_url
+from src.db import orm_models, _get_db_url, _get_connect_args
 from src.core import settings, get_now, get_app_timezone
 from .base import BaseJob
 from src.utils.diagnostics.task_exceptions import TaskSuccess
@@ -112,7 +112,11 @@ async def _optimize_database(session: AsyncSession, db_type: str) -> str:
     if db_type == "postgresql":
         logger.info("检测到 PostgreSQL，正在执行 VACUUM...")
         db_url_obj = _get_db_url()
-        auto_commit_engine = create_async_engine(db_url_obj, isolation_level="AUTOCOMMIT")
+        auto_commit_engine = create_async_engine(
+            db_url_obj,
+            isolation_level="AUTOCOMMIT",
+            connect_args=_get_connect_args(),
+        )
         try:
             async with auto_commit_engine.connect() as connection:
                 await connection.execute(text("VACUUM;"))

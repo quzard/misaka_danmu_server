@@ -4,12 +4,15 @@ import os
 import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from src.core.timezone import get_now
+from src.db import database
 from src.db.orm_models import Anime, AnimeSource, Config, Episode, RateLimitState
 from src.rate_limiter_disabled import RateLimiter as DisabledRateLimiter
 from src.schemas.control.reassociation import EpisodeResolution, ProviderResolution, ReassociationResolveRequest
@@ -327,3 +330,207 @@ async def test_disabled_rate_limiter_contract(db_env):
     assert states_after["__global__"].requestCount == 1
     assert limiter.get_status()["globalUsed"] == 1
     assert await limiter.get_global_limit_status() == (False, 0.0)
+
+
+def test_get_connect_args_asyncmy_compatibility(monkeypatch):
+    # 版本字符串解析边界值
+    assert database._parse_version_tuple("0.3.0") == (0, 3, 0)
+    assert database._parse_version_tuple("0.3.0rc1") == (0, 3, 0)
+    assert database._parse_version_tuple("0.3") == (0, 3, 0)
+    assert database._parse_version_tuple("0.2.10") == (0, 2, 10)
+    assert database._parse_version_tuple("0.3.0.post1") == (0, 3, 0)
+    assert database._parse_version_tuple("") is None
+    assert database._parse_version_tuple(None) is None
+    assert database._parse_version_tuple("invalid") is None
+
+    monkeypatch.setattr(database.settings.database, "type", "mysql")
+    monkeypatch.setattr(database.platform, "system", lambda: "Linux")
+
+    # 1a. asyncmy 0.3.0+ 显式签名包含 allow_public_key_retrieval
+    def connect_030(user=None, connect_timeout=10, allow_public_key_retrieval=False):
+        pass
+
+    monkeypatch.setattr(
+        database,
+        "_asyncmy",
+        SimpleNamespace(connect=connect_030, version=SimpleNamespace(__version__="0.3.0")),
+    )
+    assert database._get_connect_args() == {
+        "connect_timeout": 10,
+        "allow_public_key_retrieval": True,
+    }
+
+    # 1b. asyncmy 0.3.0+ 无可检测签名（Cython builtin）+ 仅 version.__version__ 暴露版本
+    monkeypatch.setattr(
+        database,
+        "_asyncmy",
+        SimpleNamespace(
+            connect=dict,
+            Connection=dict,
+            version=SimpleNamespace(__version__="0.3.0"),
+        ),
+    )
+    assert database._get_connect_args() == {
+        "connect_timeout": 10,
+        "allow_public_key_retrieval": True,
+    }
+
+    # 1c. asyncmy 0.3.0+ **kwargs 包装器 + version.__VERSION__
+    def connect_kwargs(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(
+        database,
+        "_asyncmy",
+        SimpleNamespace(
+            connect=connect_kwargs,
+            version=SimpleNamespace(__VERSION__="0.3.0rc1"),
+        ),
+    )
+    assert database._get_connect_args() == {
+        "connect_timeout": 10,
+        "allow_public_key_retrieval": True,
+    }
+
+    # 1d. asyncmy 0.3.0+ 空签名类（无 __text_signature__）+ 顶层 __version__
+    class PlainClass:
+        pass
+
+    monkeypatch.setattr(
+        database,
+        "_asyncmy",
+        SimpleNamespace(connect=PlainClass, Connection=PlainClass, __version__="0.3.1"),
+    )
+    assert database._get_connect_args() == {
+        "connect_timeout": 10,
+        "allow_public_key_retrieval": True,
+    }
+
+    # 2. asyncmy 0.2.x（显式无该参数、**kwargs 包装、无签名及未安装）不得传入该参数
+    def connect_029(user=None, connect_timeout=10):
+        pass
+
+    for mod_02x in (
+        SimpleNamespace(connect=connect_029, __version__="0.2.9"),
+        SimpleNamespace(connect=connect_kwargs, __version__="0.2.9"),
+        SimpleNamespace(connect=dict, Connection=dict, version=SimpleNamespace(__VERSION__="0.2.10")),
+        None,
+    ):
+        monkeypatch.setattr(database, "_asyncmy", mod_02x)
+        assert database._get_connect_args() == {"connect_timeout": 10}
+
+    # 3. Windows 下使用 aiomysql，即使存在 asyncmy 0.3.0 也不传 allow_public_key_retrieval
+    monkeypatch.setattr(database.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(
+        database,
+        "_asyncmy",
+        SimpleNamespace(connect=connect_030, version=SimpleNamespace(__version__="0.3.0")),
+    )
+    assert database._get_connect_args() == {"connect_timeout": 10}
+
+    # 4. PostgreSQL 分支逻辑不受影响
+    monkeypatch.setattr(database.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(database.settings.database, "type", "postgresql")
+    assert database._get_connect_args() == {"timeout": 10, "command_timeout": None}
+
+
+@pytest.mark.asyncio
+async def test_create_db_if_not_exists_passes_connect_args(monkeypatch):
+    monkeypatch.setattr(database.settings.database, "type", "mysql")
+    monkeypatch.setattr(database.settings.database, "name", "danmaku_test")
+    monkeypatch.setattr(database.platform, "system", lambda: "Linux")
+
+    def fake_connect(user=None, allow_public_key_retrieval=False):
+        pass
+
+    monkeypatch.setattr(
+        database,
+        "_asyncmy",
+        SimpleNamespace(connect=fake_connect, version=SimpleNamespace(__version__="0.3.0")),
+    )
+
+    captured = {}
+
+    class _FakeResult:
+        def scalar_one_or_none(self):
+            return "danmaku_test"
+
+    class _FakeConn:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def execute(self, _sql):
+            return _FakeResult()
+
+    class _FakeEngine:
+        def connect(self):
+            return _FakeConn()
+
+        async def dispose(self):
+            captured["disposed"] = True
+
+    def fake_create_async_engine(url, **kwargs):
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return _FakeEngine()
+
+    monkeypatch.setattr(database, "create_async_engine", fake_create_async_engine)
+
+    await database._create_db_if_not_exists()
+
+    assert captured["kwargs"]["echo"] is False
+    assert captured["kwargs"]["isolation_level"] == "AUTOCOMMIT"
+    assert captured["kwargs"]["connect_args"] == {
+        "connect_timeout": 10,
+        "allow_public_key_retrieval": True,
+    }
+    assert captured["disposed"] is True
+
+
+@pytest.mark.asyncio
+async def test_sqlalchemy_mysql_asyncmy_forwards_allow_public_key_retrieval(monkeypatch):
+    asyncmy = pytest.importorskip("asyncmy")
+
+    monkeypatch.setattr(database.settings.database, "type", "mysql")
+    monkeypatch.setattr(database.settings.database, "host", "127.0.0.1")
+    monkeypatch.setattr(database.settings.database, "port", 3306)
+    monkeypatch.setattr(database.settings.database, "user", "misaka")
+    monkeypatch.setattr(database.settings.database, "password", "secret")
+    monkeypatch.setattr(database.settings.database, "name", "danmaku_test")
+    monkeypatch.setattr(database.platform, "system", lambda: "Linux")
+
+    connect_args = database._get_connect_args()
+    assert connect_args == {
+        "connect_timeout": 10,
+        "allow_public_key_retrieval": True,
+    }
+
+    class _ConnectIntercepted(RuntimeError):
+        pass
+
+    captured = {}
+
+    async def spy_connect(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        raise _ConnectIntercepted("intercepted before network IO")
+
+    monkeypatch.setattr(asyncmy, "connect", spy_connect)
+
+    engine = create_async_engine(database._get_db_url(), connect_args=connect_args)
+    try:
+        with pytest.raises(_ConnectIntercepted):
+            async with engine.connect():
+                pass
+    finally:
+        await engine.dispose()
+
+    assert captured["kwargs"]["allow_public_key_retrieval"] is True
+    assert captured["kwargs"]["connect_timeout"] == 10
+    assert captured["kwargs"]["host"] == "127.0.0.1"
+    assert captured["kwargs"]["port"] == 3306
+    assert captured["kwargs"]["user"] == "misaka"
+    assert captured["kwargs"]["db"] == "danmaku_test"

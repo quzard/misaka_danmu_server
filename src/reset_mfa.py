@@ -19,7 +19,7 @@ sys.path.insert(0, str(project_root))
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 
-from src.db import _get_db_url
+from src.db import _get_db_url, _get_connect_args
 from src.db.orm_models import UserPassKey
 from src.db.repositories import UserRepository
 from src.core import settings
@@ -35,7 +35,7 @@ async def reset_mfa(username: str, reset_totp: bool = True, reset_passkey: bool 
         print(f"❌ {e}")
         return
 
-    engine = create_async_engine(db_url)
+    engine = create_async_engine(db_url, connect_args=_get_connect_args())
     session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
     async with session_factory() as session:
