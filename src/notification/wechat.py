@@ -8,7 +8,7 @@
 import asyncio
 import base64
 import hashlib
-import mimetypes
+import json
 import struct
 import time
 import xml.etree.ElementTree as ET
@@ -29,7 +29,9 @@ from src.notification.base import (
     ChannelCapability, ChannelCapabilities, CommandResult, IMAGE_MODE_FIELD,
 )
 from src._version import APP_VERSION
-from src.utils.image_utils import load_image_bytes
+# 图片来源选择和加载由共享流程完成，渠道只处理平台发送协议。
+from src.workflows.image_resources import load_image_bytes
+from src.utils.misc.image_processing import encode_notification_image
 
 logger = logging.getLogger(__name__)
 bot_raw_logger = logging.getLogger("bot_raw")
@@ -174,10 +176,9 @@ class WeChatChannel(BaseNotificationChannel):
 
     def _log_raw(self, direction: str, data):
         if self._is_log_raw():
-            import json as _json
             bot_raw_logger.info(
                 f"[WeCom #{self.channel_id}] {direction}\n"
-                f"{_json.dumps(data, ensure_ascii=False, indent=2) if isinstance(data, (dict, list)) else data}\n"
+                f"{json.dumps(data, ensure_ascii=False, indent=2) if isinstance(data, (dict, list)) else data}\n"
                 f"{'─' * 60}"
             )
 
@@ -273,6 +274,9 @@ class WeChatChannel(BaseNotificationChannel):
                         json=payload,
                         headers=self._relay_headers(),
                     )
+                    if not resp.is_success:
+                        self.logger.error("企业微信 API [%s] HTTP 状态异常: %s", path, resp.status_code)
+                        return None
                     return resp.json()
             except Exception as e:
                 self.logger.error(f"API [{path}] 异常: {e}")
@@ -293,8 +297,14 @@ class WeChatChannel(BaseNotificationChannel):
         if not token or not image_bytes:
             return None
 
+        try:
+            image_bytes, suffix, content_type = await asyncio.to_thread(encode_notification_image, image_bytes)
+            filename = f"poster{suffix}"
+        except Exception:
+            self.logger.warning("企业微信海报编码失败，继续发送文本", exc_info=True)
+            return None
+
         async def _upload(access_token: str) -> Optional[dict]:
-            content_type = mimetypes.guess_type(filename)[0] or "image/jpeg"
             try:
                 async with httpx.AsyncClient(timeout=30.0) as client:
                     response = await client.post(
@@ -329,11 +339,25 @@ class WeChatChannel(BaseNotificationChannel):
         self.logger.warning(f"企业微信图片消息发送失败: {(result or {}).get('errmsg', '无响应')}")
         return False
 
-    async def send_message(self, title: str, text: str, **kwargs):
-        agent_id_raw = self.config.get("agent_id", "").strip()
-        if not agent_id_raw:
-            return
-        agent_id = int(agent_id_raw)
+    def _agent_id(self) -> int:
+        """取得主动发送必需的应用 ID。"""
+        raw = str(self.config.get("agent_id") or "").strip()
+        if not raw:
+            raise ValueError("企业微信未配置 agent_id")
+        return int(raw)
+
+    async def _post_message(self, payload: dict) -> None:
+        """获取业务成功回执；仅收到 HTTP 响应不等同于消息送达。"""
+        result = await self._api_post("message/send", payload)
+        self._log_raw("⬇ message/send 响应", result or {})
+        if not isinstance(result, dict) or "errcode" not in result:
+            raise RuntimeError("企业微信消息未获得有效回执")
+        if result["errcode"] != 0:
+            raise RuntimeError(f"企业微信消息发送失败（errcode={result['errcode']}）：{result.get('errmsg', '')}")
+
+    async def send_message(self, title: str, text: str, **kwargs: Any) -> None:
+        """发送图文通知，海报失败时尝试文本兜底。"""
+        agent_id = self._agent_id()
         to_user = kwargs.get("to_user") or self.config.get("to_user", "@all").strip() or "@all"
         image_url: str = kwargs.get("image", "")
         image_bytes: Optional[bytes] = kwargs.get("image_bytes")
@@ -349,6 +373,11 @@ class WeChatChannel(BaseNotificationChannel):
             image_bytes = await load_image_bytes(image_url)
 
         content = f"【{title}】\n{text}" if title else text
+
+        if poster_mode and image_url:
+            # 本地 WebP 需公开 JPEG 地址；无公网域名时保留图片上传+文字回退。
+            if image_url.startswith("/data/images/") or image_url.split("?", 1)[0].lower().endswith(".webp"):
+                image_url = await self.build_public_image_url(image_url, image_bytes)
 
         if poster_mode and image_url:
             # 海报模式：用 news 图文卡片实现图文合一（需要可访问的 picurl）
@@ -375,21 +404,13 @@ class WeChatChannel(BaseNotificationChannel):
             "agentid": agent_id,
             "text": {"content": content},
         }
-        result = await self._api_post("message/send", payload)
-        if result and result.get("errcode", -1) != 0:
-            self.logger.error(f"发送消息失败: {result.get('errmsg')}")
+        await self._post_message(payload)
 
-    async def _send_text_to(self, to_user: str, text: str):
+    async def _send_text_to(self, to_user: str, text: str) -> None:
         """回复消息给指定用户"""
-        agent_id = self.config.get("agent_id", "").strip()
-        if not agent_id:
-            return
-        payload = {"touser": to_user, "msgtype": "text", "agentid": int(agent_id), "text": {"content": text}}
+        payload = {"touser": to_user, "msgtype": "text", "agentid": self._agent_id(), "text": {"content": text}}
         self._log_raw("⬆ sendMessage 请求", payload)
-        d = await self._api_post("message/send", payload)
-        self._log_raw("⬇ sendMessage 响应", d or {})
-        if d and d.get("errcode", -1) != 0:
-            self.logger.error(f"回复失败: {d.get('errmsg')}")
+        await self._post_message(payload)
 
     def register_commands(self, commands: Dict[str, str]) -> None:
         """注册企业微信自定义菜单（click 按钮，key=命令名）"""
@@ -575,20 +596,16 @@ class WeChatChannel(BaseNotificationChannel):
 
     async def _send_news_to(self, to_user: str, articles: list) -> None:
         """发送图文消息（news 类型），articles 最多 8 条"""
-        agent_id = self.config.get("agent_id", "").strip()
-        if not agent_id or not articles:
-            return
+        if not articles:
+            raise ValueError("企业微信图文消息缺少文章")
         payload = {
             "touser": to_user,
             "msgtype": "news",
-            "agentid": int(agent_id),
+            "agentid": self._agent_id(),
             "news": {"articles": articles[:8]},
         }
         self._log_raw("⬆ sendNews 请求", payload)
-        d = await self._api_post("message/send", payload)
-        self._log_raw("⬇ sendNews 响应", d or {})
-        if d and d.get("errcode", -1) != 0:
-            self.logger.error(f"发送图文消息失败: {d.get('errmsg')}")
+        await self._post_message(payload)
 
     async def _render_result(self, user_id: str, result: CommandResult):
         """渲染响应 — 企业微信无内联按钮，降级为编号文本列表"""
@@ -605,8 +622,7 @@ class WeChatChannel(BaseNotificationChannel):
 
         # 按钮降级为纯文本列表，并保存编号→callback_data 映射
         if result.reply_markup:
-            from src.services.notification_service import NotificationService
-            text = NotificationService._buttons_to_text_fallback(text, result.reply_markup)
+            text = self.service._buttons_to_text_fallback(text, result.reply_markup)
             # 提取 callback_data 列表，顺序与编号一致
             mapping = []
             for row in result.reply_markup:
@@ -629,7 +645,13 @@ class WeChatChannel(BaseNotificationChannel):
             articles = await self.localize_articles(result.articles)
             has_image = any(a.get("picurl") for a in articles)
             if has_image:
-                await self._send_news_to(user_id, articles)
+                try:
+                    await self._send_news_to(user_id, articles)
+                except RuntimeError as exc:
+                    # 卡片未送达，保留完整列表及操作提示，不能按成功卡片裁剪文字。
+                    self.logger.warning("企业微信交互卡片发送失败，降级为完整文本: %s", exc)
+                    await self._send_text_to(user_id, text)
+                    return
                 # 文字部分去掉结果列表，只保留第一行标题 + 操作选项
                 first_line = text.split("\n")[0]
                 ops_start = text.find("可用操作：")
@@ -644,7 +666,7 @@ class WeChatChannel(BaseNotificationChannel):
         await self._send_text_to(user_id, text)
 
     async def test_connection(self) -> Dict[str, Any]:
-        if not all(self.config.get(k, "").strip() for k in ("corp_id", "corp_secret", "agent_id")):
+        if not all(str(self.config.get(k) or "").strip() for k in ("corp_id", "corp_secret", "agent_id")):
             return {"success": False, "message": "请填写 corp_id、corp_secret 和 agent_id"}
         self._access_token = None
         token = await self._get_access_token()

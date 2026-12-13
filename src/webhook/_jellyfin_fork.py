@@ -3,14 +3,16 @@
 Jellyfin Webhook 插件（Generic 目的地）需要勾选 UserDataSaved 事件，以及 Episodes、Movies、Seasons、Series 条目类型；
 建议再加请求头 Content-Type: application/json（插件默认发 text/plain，misaka 会对每个请求记一条警告）。
 
-文件名以下划线开头：WebhookManager 自动发现处理器时会跳过它。
+本模块仅负责无状态事件解析与标准化事件收集（符合 v2.9.5 BaseWebhook 契约），
+弹幕保鲜登记与整剧按季探测等编排操作由 src/workflows/webhook_receive.py 与 src/workflows/webhook_season_probe.py 承担。
+文件名以下划线开头：自动发现处理器时会跳过它。
 """
 import logging
 import time
 from datetime import datetime
 from typing import Any, Dict, Optional
 
-from ._season_probe import SeasonProbeMixin
+from src.schemas.webhook import WebhookIngestEvent, WebhookSeasonProbeEvent
 
 logger = logging.getLogger(__name__)
 
@@ -69,13 +71,13 @@ def _premiere_year(payload: Dict[str, Any]) -> Optional[int]:
     return None
 
 
-class JellyfinForkMixin(SeasonProbeMixin):
-    async def _route_fork_event(self, payload: Dict[str, Any], event_type: Optional[str], webhook_source: str) -> Optional[str]:
-        """在上游处理之前调用。返回交给上游处理的事件类型；返回 None 表示已在这里处理完。"""
+class JellyfinForkMixin:
+    def _route_fork_event(self, payload: Dict[str, Any], event_type: Optional[str], webhook_source: str) -> Optional[str]:
+        """在上游处理之前调用。返回交给上游处理的事件类型；返回 None 表示已在这里收集完事件。"""
         # 所在季目录没有编号时，插件发来的单集事件不带 SeasonNumber。
         # 有集号的按第 1 季处理，与 Jellyfin 给这些单集的 ParentIndexNumber 一致。
         if (
-            event_type in ["ItemAdded", "UserDataSaved"]
+            event_type in ("ItemAdded", "UserDataSaved")
             and payload.get("ItemType") == "Episode"
             and payload.get("SeasonNumber") is None
             and payload.get("EpisodeNumber") is not None
@@ -84,9 +86,8 @@ class JellyfinForkMixin(SeasonProbeMixin):
             payload["SeasonNumber"] = 1
 
         if event_type == "ItemAdded":
-            # 给新入库的单集和电影登记弹幕重抓计划，见 src/fork_freshness.py
-            from src.fork_freshness import register_ingest
-            await register_ingest(self._session_factory, payload)
+            # 发出入库登记事件，由编排层在接收到事件后登记弹幕重抓计划，见 src/fork_freshness.py
+            self.events.append(WebhookIngestEvent(payload=dict(payload)))
 
         if event_type != "UserDataSaved":
             return event_type
@@ -98,7 +99,7 @@ class JellyfinForkMixin(SeasonProbeMixin):
             return None
 
         item_type = payload.get("ItemType")
-        if item_type not in ["Episode", "Movie", "Season", "Series"]:
+        if item_type not in ("Episode", "Movie", "Season", "Series"):
             logger.info(f"Webhook: 忽略非 'Episode'、'Movie'、'Season' 或 'Series' 的媒体项 (类型: {item_type})")
             return None
 
@@ -108,14 +109,14 @@ class JellyfinForkMixin(SeasonProbeMixin):
             return None
         logger.info(f"Jellyfin Webhook: 用户{trigger}了 {item_type} '{title}'，触发弹幕搜索。")
 
-        if item_type in ["Episode", "Movie"]:
-            # 其余处理与新入库相同，交给上游流程
+        if item_type in ("Episode", "Movie"):
+            # 其余处理与新入库相同，交给上游流程生成 WebhookImportEvent
             return "ItemAdded"
         if item_type == "Season" and payload.get("SeasonNumber") is not None:
-            await self._dispatch_jellyfin_season(payload, webhook_source)
+            self._collect_jellyfin_season(payload, webhook_source)
         else:
-            # 整部剧，或没有季号的季：后台探测季列表后逐季整季导入
-            await self._dispatch_jellyfin_series(payload, webhook_source)
+            # 整部剧，或没有季号的季：发出按季探测事件，由编排层后台探测季列表后逐季整季导入
+            self._collect_jellyfin_series(payload, webhook_source)
         return None
 
     def _jellyfin_base_payload(self, payload: Dict[str, Any], series_title: str, series_id: Any, season_id: Any) -> Dict[str, Any]:
@@ -141,8 +142,8 @@ class JellyfinForkMixin(SeasonProbeMixin):
             "mediaServerEpisodeId": None,
         }
 
-    async def _dispatch_jellyfin_season(self, payload: Dict[str, Any], webhook_source: str):
-        """整季：直接分发整季导入，季的 ItemId 作为 mediaServerSeasonId。"""
+    def _collect_jellyfin_season(self, payload: Dict[str, Any], webhook_source: str) -> None:
+        """整季：直接收集整季导入事件，季的 ItemId 作为 mediaServerSeasonId。"""
         series_title = payload.get("SeriesName")
         season = payload.get("SeasonNumber")
         if not series_title:
@@ -150,14 +151,15 @@ class JellyfinForkMixin(SeasonProbeMixin):
             return
 
         base_payload = self._jellyfin_base_payload(payload, series_title, payload.get("SeriesId"), payload.get("ItemId"))
-        await self.dispatch_task(
+        self.add_import(
             task_title=f"Webhook（jellyfin）搜索: {series_title} - S{season:02d} 全季",
             unique_key=f"webhook-search-{series_title}-S{season}-全季",
             payload={**base_payload, "season": season, "searchKeyword": f"{series_title} S{season:02d}"},
             webhook_source=webhook_source,
         )
 
-    async def _dispatch_jellyfin_series(self, payload: Dict[str, Any], webhook_source: str):
+    def _collect_jellyfin_series(self, payload: Dict[str, Any], webhook_source: str) -> None:
+        """整剧或无季号季：收集按季探测事件，由编排层后台搜索并逐季派发。"""
         if payload.get("ItemType") == "Series":
             series_title, series_id = payload.get("Name"), payload.get("ItemId")
         else:
@@ -167,4 +169,11 @@ class JellyfinForkMixin(SeasonProbeMixin):
             return
 
         base_payload = self._jellyfin_base_payload(payload, series_title, series_id, None)
-        await self._dispatch_by_season_probe(series_title, base_payload, webhook_source, "jellyfin")
+        self.events.append(
+            WebhookSeasonProbeEvent(
+                series_title=series_title,
+                base_payload=base_payload,
+                webhook_source=webhook_source,
+                server_label="jellyfin",
+            )
+        )

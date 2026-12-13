@@ -1,5 +1,6 @@
 import { Tabs } from 'antd'
 import { TokenManage } from './components/TokenManage'
+import { TimingRules } from './components/TimingRules.jsx'
 import { OutputManage } from './components/OutputManage'
 import { MatchFallbackSetting } from './components/MatchFallbackSetting'
 import DanmakuStorage from '../setting/components/DanmakuStorage'
@@ -29,6 +30,11 @@ export const Bullet = () => {
       children: <OutputManage />,
     },
     {
+      label: t('bullet.timing.tab'),
+      key: 'timing',
+      children: <TimingRules />,
+    },
+    {
       label: t('bullet.tabStorage'),
       key: 'storage',
       children: <DanmakuStorage />,
@@ -55,12 +61,14 @@ export const Bullet = () => {
     <div className="my-6">
       {isMobile ? (
         <MobileTabs
+          className="page-tabs"
           items={tabItems}
           defaultActiveKey={key}
           onChange={handleTabChange}
         />
       ) : (
         <Tabs
+          className="page-tabs"
           activeKey={key}
           items={tabItems}
           onChange={handleTabChange}

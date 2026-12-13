@@ -8,8 +8,8 @@
 3. 每天夜里找出弹幕数明显少于同季邻近各集的分集，各重抓一次。
 
 入口：
-- register_ingest：webhook/_jellyfin_fork.py 在收到 ItemAdded 时调用
-- on_play：api/dandan/predownload.py 在客户端取弹幕时调用
+- register_ingest：workflows/webhook_receive.py 在收到 ItemAdded（WebhookIngestEvent）时调用
+- on_play：workflows/danmaku/predownload_flow.py 在客户端取弹幕时调用
 - tick：internal_tasks/fork_danmaku_freshness.py 每 5 分钟调用
 
 重抓用的任务标识与上游的手动刷新相同（refresh-episode-<id>），
@@ -86,7 +86,7 @@ class _Deps:
     task_manager: Any
     scraper_manager: Any
     rate_limiter: Any
-    config_manager: Any
+    config_service: Any
 
 
 @dataclass
@@ -206,7 +206,7 @@ async def _submit_refresh(deps: _Deps, episode_id: int, title: str) -> None:
         return refresh_episode_task(
             episodeId=episode_id, session=session, manager=deps.scraper_manager,
             rate_limiter=deps.rate_limiter, progress_callback=progress_callback,
-            config_manager=deps.config_manager,
+            config_service=deps.config_service,
         )
 
     try:
@@ -231,8 +231,8 @@ async def _episode_label(session, episode: Episode) -> str:
     return f"{row.title} S{row.season:02d}E{episode.episodeIndex:02d}"
 
 
-async def _is_enabled(config_manager) -> bool:
-    return str(await config_manager.get(ENABLED_KEY, "true")).lower() == "true"
+async def _is_enabled(config_service) -> bool:
+    return str(await config_service.get(ENABLED_KEY, "true")).lower() == "true"
 
 
 # --- 入口一：入库时登记 ---
@@ -264,10 +264,10 @@ async def register_ingest(session_factory, payload: Dict[str, Any]) -> None:
 
 # --- 入口二：播放时刷新下一集 ---
 
-async def on_play(current_episode_id: int, session_factory, task_manager, scraper_manager, rate_limiter, config_manager) -> None:
+async def on_play(current_episode_id: int, session_factory, task_manager, scraper_manager, rate_limiter, config_service) -> None:
     """客户端取第 N 集的弹幕时调用。出错只记日志，不影响取弹幕。"""
     try:
-        if not await _is_enabled(config_manager):
+        if not await _is_enabled(config_service):
             return
         # 客户端一次播放可能取好几次弹幕，十分钟内同一集只看一次
         mono = time.monotonic()
@@ -277,7 +277,7 @@ async def on_play(current_episode_id: int, session_factory, task_manager, scrape
             return
         _play_seen[current_episode_id] = mono
 
-        deps = _Deps(session_factory, task_manager, scraper_manager, rate_limiter, config_manager)
+        deps = _Deps(session_factory, task_manager, scraper_manager, rate_limiter, config_service)
         now = get_now()
         async with session_factory() as session:
             await _ensure_tables(session)
@@ -320,8 +320,8 @@ async def on_play(current_episode_id: int, session_factory, task_manager, scrape
 async def tick(app) -> None:
     """每 5 分钟一次：处理到期的重抓计划；凌晨补一次偏少的分集。"""
     state = app.state
-    deps = _Deps(state.db_session_factory, state.task_manager, state.scraper_manager, state.rate_limiter, state.config_manager)
-    if not await _is_enabled(deps.config_manager):
+    deps = _Deps(state.db_session_factory, state.task_manager, state.scraper_manager, state.rate_limiter, state.config_service)
+    if not await _is_enabled(deps.config_service):
         return
     now = get_now()
     async with deps.session_factory() as session:

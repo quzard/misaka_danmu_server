@@ -1,15 +1,25 @@
-# fork 扩展的测试
+# fork 扩展测试（v2.9.5）
 
-这两个脚本测试 fork 自己加的功能，在 misaka 镜像的一次性容器里运行，把工作区里改过的文件挂载进去。
+本目录通过 `pytest` 验证 fork 在上游 `v2.9.5` 架构上的全部定制逻辑与回归用例，默认使用 SQLite + 临时目录，不依赖外部 MySQL，也不触碰仓库配置或正式数据库。
 
-- `test_webhooks.py <输出.json>`：把各种 Jellyfin 的 webhook 负载交给处理器，记录分发出去的任务。对新旧两版各跑一次，对比输出。不需要数据库和网络。
-- `test_robustness.py`：几处数据一致性修复：合并作品的冲突解决路径、弹幕文件丢失时的刷新、海报按内容命名。需要 MySQL，用临时库 `danmuapi_forktest_rb`，跑完删除。挂载 `src/db/crud/reassociation.py`、`src/db/crud/danmaku.py`、`src/utils/image_utils.py`。
-- `test_freshness.py`：弹幕保鲜（`src/fork_freshness.py`）。需要能连上 MySQL，会新建临时数据库 `danmuapi_forktest`，跑完删除，不碰正式的库。
+## 覆盖范围
+
+- `test_webhooks.py`：Jellyfin Webhook 解析层（`src/webhook/jellyfin.py` + `src/webhook/_jellyfin_fork.py`）与编排层（`src/workflows/webhook_receive.py` + `src/workflows/webhook_season_probe.py`），涵盖 26 项触发/过滤/去重/409 续跑/`ItemDeleted`+`ItemRemoved` 兼容及入库保鲜事件登记。
+- `test_robustness.py`：
+  - 上游重关联流程（`src/workflows/reassociation_flow.py`）源顺序与保留源分集冲突路径；
+  - 弹幕文件丢失刷新自愈（`src/workflows/danmaku_import.py::save_danmaku_for_episode`，含普通刷新与 `import_if_increased` 路径）；
+  - 海报按内容 SHA-256 + WebP 去重（`src/workflows/image_download.py`）；
+  - `FileStorageService.resource_copy2` 原子替换（防 SIGBUS）及异常临时文件清理；
+  - 弹幕源自动更新无 Docker socket 跳过重启与遗留 `auto_update*` 目录清理；
+  - 无流控开关 `DISABLE_RATE_LIMITER`（`src/rate_limiter_disabled.py`）基于 `DatabaseService.rate_limit` Repository 的计数、哨兵豁免与周期重置契约。
+- `test_freshness.py`：弹幕保鲜（`src/fork_freshness.py`）、播放钩子（`src/workflows/danmaku/predownload_flow.py`）、内置轮询自动发现（`src/internal_tasks/fork_danmaku_freshness.py`）、`refresh_episode_task(..., config_service=...)` 签名一致，以及分集 URL 变更联动更新 `providerEpisodeId` 和标题（`src/db/repositories/episode.py`）。
+
+## 运行方式
+
+本地（需 Python 3.12+ 虚拟环境，包含应用依赖与 `pytest`、`pytest-asyncio`、`aiosqlite`）：
 
 ```bash
-I=ghcr.io/quzard/misaka_danmu_server:main
-docker run --rm --network danmu_default -e MYSQL_ROOT_PASSWORD=... --entrypoint python \
-  -v $PWD/fork_tests:/t -v $PWD/src/fork_freshness.py:/app/src/fork_freshness.py:ro \
-  -v $PWD/src/db/crud/episode.py:/app/src/db/crud/episode.py:ro \
-  $I /t/test_freshness.py
+pytest -v fork_tests
 ```
+
+在缺少闭源 `.so`（`rate_limiter.so`、`security_core.so`）的本地源码环境中，`fork_tests/conftest.py` 会自动注入 `rate_limiter_disabled` 与轻量安全替身，并在内存/临时目录下完成隔离测试。
