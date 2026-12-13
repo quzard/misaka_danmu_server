@@ -1,4 +1,4 @@
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useBlocker, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   deleteAnimeEpisode,
   deleteAnimeEpisodeSingle,
@@ -11,8 +11,11 @@ import {
   refreshEpisodeDanmaku,
   refreshEpisodesBulk,
   resetEpisode,
+  sortEpisodes,
   validateImportUrl,
   importCollection,
+  detectXmlRepair,
+  fixXmlRepair,
 } from '../../apis'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -26,13 +29,13 @@ import {
   Modal,
   Space,
   Switch,
-  Table,
   Tooltip,
   Upload,
   Tag,
   Typography,
 } from 'antd'
 import dayjs from 'dayjs'
+import { matchingEpisodes, parseEpisodeRanges } from './episodeRangeSelection.mjs'
 import { MyIcon } from '@/components/MyIcon'
 import {
   EditOutlined,
@@ -43,6 +46,9 @@ import {
   CheckCircleOutlined,
   ExclamationCircleOutlined,
   LinkOutlined,
+  ToolOutlined,
+  LoadingOutlined,
+  ClockCircleOutlined,
 } from '@ant-design/icons'
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors } from '@dnd-kit/core'
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
@@ -53,6 +59,7 @@ import { useModal } from '../../ModalContext'
 import { useMessage } from '../../MessageContext'
 import { BatchImportModal } from '../../components/BatchImportModal'
 import { DanmakuEditModal } from '../../components/DanmakuEditModal'
+import { EpisodeSortBoard, getSortSlots, sortByOriginalIndex } from '../../components/EpisodeSortBoard'
 import { isUrl } from '../../utils/data'
 import { useAtomValue } from 'jotai'
 import { isMobileAtom } from '../../../store'
@@ -77,6 +84,41 @@ export const EpisodeDetail = () => {
   const [animeDetail, setAnimeDetail] = useState({})
   const [episodeList, setEpisodeList] = useState([])
   const [selectedRows, setSelectedRows] = useState([])
+  const [rangeOpen, setRangeOpen] = useState(false)
+  const [rangeText, setRangeText] = useState('')
+  const [rangeBusy, setRangeBusy] = useState(false)
+  const rangeRequest = useRef(0)
+  useEffect(() => {
+    setSelectedRows([])
+    setRangeOpen(false)
+    setRangeBusy(false)
+    return () => { rangeRequest.current++ }
+  }, [id, animeId])
+
+  const selectByRange = async () => {
+    const ranges = parseEpisodeRanges(rangeText)
+    if (ranges.some(range => !range)) return messageApi.warning(t('episodePage.rangeInvalid'))
+    const request = ++rangeRequest.current
+    setRangeBusy(true)
+    try {
+      // 仅操作当前来源，跨页按集号匹配，全部取齐后才更新已有选择。
+      let rows = episodeList
+      if (episodeList.length < pagination.total) {
+        const res = await getEpisodes({ sourceId: Number(id), page: 1, pageSize: pagination.total })
+        rows = res.data.list
+        if (!Array.isArray(rows) || rows.length < res.data.total) throw new Error('incomplete')
+      }
+      if (request !== rangeRequest.current) return
+      const matches = matchingEpisodes(rows, ranges)
+      if (!matches.length) return messageApi.warning(t('episodePage.rangeEmpty'))
+      setSelectedRows(prev => [...new Map([...prev, ...matches].map(row => [row.episodeId, row])).values()])
+      setRangeOpen(false)
+    } catch {
+      if (request === rangeRequest.current) messageApi.error(t('episodePage.fetchDetailFailed'))
+    } finally {
+      if (request === rangeRequest.current) setRangeBusy(false)
+    }
+  }
   const [sourceInfo, setSourceInfo] = useState({})
   const [pagination, setPagination] = useState({
     current: 1,
@@ -87,9 +129,11 @@ export const EpisodeDetail = () => {
   const [form] = Form.useForm()
   const [editOpen, setEditOpen] = useState(false)
   const [confirmLoading, setConfirmLoading] = useState(false)
-  const [resetOpen, setResetOpen] = useState(false)
-  const [resetLoading, setResetLoading] = useState(false)
-  const [resetInfo, setResetInfo] = useState({})
+  // 页面内拖拽排序模式：sortItems 为全量分集的本地新顺序，保存前不影响服务端
+  const [sortMode, setSortMode] = useState(false)
+  const [sortItems, setSortItems] = useState([])
+  const [sortLoading, setSortLoading] = useState(false)
+  const [sortSaving, setSortSaving] = useState(false)
   const [isBatchModalOpen, setIsBatchModalOpen] = useState(false)
   const [isEditing, setIsEditing] = useState(false)
   const uploadRef = useRef(null)
@@ -122,6 +166,11 @@ export const EpisodeDetail = () => {
 
   // 弹幕编辑弹窗状态
   const [isDanmakuEditModalOpen, setIsDanmakuEditModalOpen] = useState(false)
+
+  // XML 修复工具状态
+  const [xmlRepairOpen, setXmlRepairOpen] = useState(false)
+  const [xmlRepairLoading, setXmlRepairLoading] = useState(false)
+  const [xmlRepairRows, setXmlRepairRows] = useState([])  // 每集的检测状态行
 
   // 当默认分页大小加载完成后，更新 pagination
   useEffect(() => {
@@ -190,6 +239,94 @@ export const EpisodeDetail = () => {
   useEffect(() => {
     getDetail()
   }, [id, animeId, pagination.current, pagination.pageSize])
+
+  const sortChangedCount = useMemo(() => {
+    const slots = getSortSlots(sortItems)
+    return sortItems.filter((item, i) => item.episodeIndex !== slots[i]).length
+  }, [sortItems])
+
+  // 有未保存的排序改动时拦截站内跳转与关闭/刷新页面
+  const sortBlocker = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      sortMode && sortChangedCount > 0 && currentLocation.pathname !== nextLocation.pathname
+  )
+  useEffect(() => {
+    if (sortBlocker.state !== 'blocked') return
+    modalApi.confirm({
+      title: t('episodeSort.leaveTitle'),
+      content: t('episodeSort.leaveContent', { count: sortChangedCount }),
+      okText: t('episodeSort.discard'),
+      cancelText: t('episodeSort.keepEditing'),
+      onOk: () => sortBlocker.proceed(),
+      onCancel: () => sortBlocker.reset(),
+    })
+  }, [sortBlocker.state])
+  useEffect(() => {
+    if (!sortMode || !sortChangedCount) return
+    const onBeforeUnload = e => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [sortMode, sortChangedCount])
+
+  /** 进入拖拽排序模式：一次性加载本源全部分集，排序必须基于全量 */
+  const enterSortMode = async () => {
+    setSortMode(true)
+    setSelectedRows([])
+    setSortLoading(true)
+    try {
+      const total = pagination.total || episodeList.length
+      const res = await getEpisodes({ sourceId: Number(id), page: 1, pageSize: Math.max(total, 1) })
+      setSortItems(sortByOriginalIndex(res.data?.list || []))
+    } catch (error) {
+      messageApi.error(t('episodeSort.loadFailed', { error: error.message }))
+      setSortMode(false)
+    } finally {
+      setSortLoading(false)
+    }
+  }
+
+  const exitSortMode = () => {
+    setSortMode(false)
+    setSortItems([])
+  }
+
+  /** 取消：有改动时二次确认再丢弃 */
+  const cancelSortMode = () => {
+    if (!sortChangedCount) {
+      exitSortMode()
+      return
+    }
+    modalApi.confirm({
+      title: t('episodeSort.leaveTitle'),
+      content: t('episodeSort.leaveContent', { count: sortChangedCount }),
+      okText: t('episodeSort.discard'),
+      cancelText: t('episodeSort.keepEditing'),
+      onOk: exitSortMode,
+    })
+  }
+
+  /** 保存并退出：提交新顺序，后端按原集数集合重新分配 */
+  const saveSortMode = async () => {
+    if (!sortChangedCount) {
+      exitSortMode()
+      return
+    }
+    setSortSaving(true)
+    try {
+      await sortEpisodes({ sourceId: Number(id), episodeIds: sortItems.map(i => i.episodeId) })
+      messageApi.success(t('episodeSort.submitted'))
+      exitSortMode()
+      // 任务异步执行，稍等再刷新列表以展示新集数
+      setTimeout(getDetail, 2000)
+    } catch (error) {
+      messageApi.error(t('episodeSort.submitFailed', { error: error?.detail || error.message }))
+    } finally {
+      setSortSaving(false)
+    }
+  }
 
   // 处理 URL 参数 batchEdit=all，自动打开批量编辑弹窗
   const batchEditParam = searchParams.get('batchEdit')
@@ -717,27 +854,6 @@ export const EpisodeDetail = () => {
     }
   }
 
-  const keepColumns = [
-    {
-      title: t('episodePage.colEpisodeIndex'),
-      dataIndex: 'episodeIndex',
-      key: 'episodeIndex',
-      width: 60,
-    },
-    {
-      title: t('episodePage.colTitle'),
-      dataIndex: 'title',
-      key: 'title',
-      width: 200,
-    },
-    {
-      title: t('episodePage.colCommentCount'),
-      dataIndex: 'commentCount',
-      key: 'commentCount',
-      width: 60,
-    },
-  ]
-
   const handleBatchDelete = () => {
     deleteFilesRef.current = true // 重置为默认值
     modalApi.confirm({
@@ -883,6 +999,80 @@ export const EpisodeDetail = () => {
         setSelectedRows([])
       },
     })
+  }
+
+  /**
+   * 打开 XML 修复工具：弹窗立即显示，逐批检测分集并实时更新进度
+   */
+  const handleOpenXmlRepair = async () => {
+    if (!episodeList.length) return
+    const episodes = selectedRows.length ? selectedRows : episodeList
+    // 初始化所有行为"待检测"
+    const initialRows = episodes.map(e => ({
+      id: e.id,
+      episodeIndex: e.episodeIndex,
+      episodeTitle: e.episodeName || e.episodeTitle || '',
+      status: 'pending',
+      repairInfo: null,
+    }))
+    setXmlRepairRows(initialRows)
+    setXmlRepairLoading(true)
+    setXmlRepairOpen(true)
+
+    // 分批检测（每批 5 集），逐批更新状态
+    const BATCH_SIZE = 5
+    try {
+      for (let i = 0; i < episodes.length; i += BATCH_SIZE) {
+        const batch = episodes.slice(i, i + BATCH_SIZE)
+        const batchIds = batch.map(e => e.id)
+        // 先把本批设为"检测中"
+        setXmlRepairRows(prev => prev.map(row =>
+          batchIds.includes(row.id) ? { ...row, status: 'checking' } : row
+        ))
+        try {
+          const res = await detectXmlRepair(batchIds)
+          const resultMap = {}
+          for (const r of (res.data?.results ?? [])) {
+            resultMap[r.episodeId] = r
+          }
+          // 更新本批结果
+          setXmlRepairRows(prev => prev.map(row => {
+            if (!batchIds.includes(row.id)) return row
+            const r = resultMap[row.id]
+            return r
+              ? { ...row, status: r.status, repairInfo: r.repairInfo ?? null }
+              : { ...row, status: 'missing', repairInfo: null }
+          }))
+        } catch {
+          // 本批失败则标为 missing
+          setXmlRepairRows(prev => prev.map(row =>
+            batchIds.includes(row.id) ? { ...row, status: 'missing', repairInfo: null } : row
+          ))
+        }
+      }
+    } finally {
+      setXmlRepairLoading(false)
+    }
+  }
+
+  /**
+   * 执行 XML 文件修复（后台任务）
+   */
+  const handleFixXml = async () => {
+    const repairableIds = xmlRepairRows
+      .filter(r => r.status === 'repairable')
+      .map(r => r.id)
+    if (!repairableIds.length) {
+      messageApi.info(t('episodePage.xmlRepairNoRepairable'))
+      return
+    }
+    try {
+      await fixXmlRepair(repairableIds)
+      messageApi.success(t('episodePage.xmlRepairSubmitted'))
+      setXmlRepairOpen(false)
+    } catch (err) {
+      messageApi.error(err.detail || err.message || t('episodePage.xmlRepairFailed'))
+    }
   }
 
   // URL解析函数（手动导入分集时使用）
@@ -1095,27 +1285,6 @@ export const EpisodeDetail = () => {
     })
   }
 
-  const handleResetMainEpisode = async () => {
-    try {
-      if (resetLoading) return
-      setResetLoading(true)
-      const episodeIds = resetInfo?.toDelete?.map(ep => Number(ep.episodeId))
-      await deleteAnimeEpisode({
-        episodeIds: episodeIds,
-      })
-      await resetEpisode({
-        sourceId: Number(id),
-      })
-      messageApi.success(t('episodePage.resetSubmitted'))
-    } catch (error) {
-      messageApi.error(t('episodePage.resetSubmitFailed', { error: error.message }))
-    } finally {
-      setResetInfo({})
-      setResetOpen(false)
-      setResetLoading(false)
-    }
-  }
-
   const handleUpload = async ({ file }) => {
     setUploading(true)
 
@@ -1197,6 +1366,48 @@ export const EpisodeDetail = () => {
         <div className="mb-3 text-sm text-gray-600 dark:text-gray-400">
           💡 {isMobile ? t('episodePage.selectTipMobile') : t('episodePage.selectTipDesktop')}{t('episodePage.selectTipSuffix')}
         </div>
+        {!sortMode && (
+          <Space wrap className="mb-3">
+            <Button onClick={() => { setRangeText(''); setRangeOpen(true) }}>{t('episodePage.rangeSelect')}</Button>
+            <span>{t('episodePage.rangeCount', { count: selectedRows.length })}</span>
+            {!!selectedRows.length && <Button type="link" onClick={() => setSelectedRows([])}>{t('episodePage.rangeClear')}</Button>}
+            <Modal title={t('episodePage.rangeSelect')} open={rangeOpen} confirmLoading={rangeBusy}
+              okText={t('episodePage.rangeAdd')} onOk={selectByRange} onCancel={() => { rangeRequest.current++; setRangeBusy(false); setRangeOpen(false) }}>
+              <p>{t('episodePage.rangeHint')}</p>
+              <Input aria-label={t('episodePage.rangeSelect')} placeholder="1-12, 15, 20-24" value={rangeText} maxLength={512}
+                disabled={rangeBusy} onChange={e => setRangeText(e.target.value)} onPressEnter={selectByRange} />
+            </Modal>
+          </Space>
+        )}
+        {sortMode ? (
+          // 排序模式下整条工具栏切换成排序栏，吸顶便于长列表随时保存
+          <div
+            className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-2 py-2"
+            style={{ background: 'var(--color-card, #fff)' }}
+          >
+            <div className="flex items-center gap-2 text-sm">
+              <HolderOutlined />
+              <span>{isMobile ? t('episodeSort.hintMobile') : t('episodeSort.hintDesktop')}</span>
+              {sortChangedCount > 0 && (
+                <Tag color="blue">{t('episodeSort.changed', { count: sortChangedCount })}</Tag>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                disabled={!sortChangedCount || sortSaving}
+                onClick={() => setSortItems(prev => sortByOriginalIndex(prev))}
+              >
+                {t('episodeSort.reset')}
+              </Button>
+              <Button disabled={sortSaving} onClick={cancelSortMode}>
+                {t('common.cancel')}
+              </Button>
+              <Button type="primary" loading={sortSaving} disabled={sortLoading} onClick={saveSortMode}>
+                {t('episodeSort.saveAndExit', { count: sortChangedCount })}
+              </Button>
+            </div>
+          </div>
+        ) : (
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <Button
             onClick={() => {
@@ -1227,39 +1438,13 @@ export const EpisodeDetail = () => {
               </Tooltip>
             </Button>
             <Button
-              onClick={() => {
-                const validCounts = episodeList
-                  .map(ep => Number(ep.commentCount))
-                  .filter(n => Number.isFinite(n) && n >= 0)
-                if (validCounts.length === 0) {
-                  messageApi.error(t('episodePage.danmakuUnavailable'))
-                  return
-                }
-                const average =
-                  validCounts.reduce((a, b) => a + b, 0) / validCounts.length
-                const toDelete = episodeList.filter(
-                  ep => Number(ep.commentCount) < average
-                )
-                const toKeep = episodeList.filter(
-                  ep => Number(ep.commentCount) >= average
-                )
-
-                if (toDelete.length === 0) {
-                  messageApi.error(
-                    t('episodePage.noEpisodeBelowAvg', { avg: average.toFixed(2) })
-                  )
-                  return
-                }
-                setResetInfo({
-                  average,
-                  toDelete,
-                  toKeep,
-                })
-                setResetOpen(true)
-              }}
+              onClick={enterSortMode}
               disabled={!episodeList.length}
             >
-              {t('episodePage.btnReorderMain')}
+              <Tooltip title={t('episodeSort.btnTip')}>
+                <HolderOutlined />
+                <span className="ml-1">{t('episodeSort.btn')}</span>
+              </Tooltip>
             </Button>
             <Button
               onClick={() => {
@@ -1285,6 +1470,15 @@ export const EpisodeDetail = () => {
               <Tooltip title={t('episodePage.tipDanmakuEdit')}>
                 <EditOutlined />
                 <span className="ml-1">{t('episodePage.btnDanmakuEdit')}</span>
+              </Tooltip>
+            </Button>
+            <Button
+              onClick={handleOpenXmlRepair}
+              disabled={!episodeList.length}
+            >
+              <Tooltip title={t('episodePage.tipXmlRepair')}>
+                <ToolOutlined />
+                <span className="ml-1">{t('episodePage.btnXmlRepair')}</span>
               </Tooltip>
             </Button>
             {isXmlImport && (
@@ -1314,8 +1508,16 @@ export const EpisodeDetail = () => {
             </Button>
           </div>
         </div>
+        )}
         <div className="mb-4"></div>
-        {episodeList?.length ? (
+        {sortMode ? (
+          <EpisodeSortBoard
+            items={sortItems}
+            onChange={setSortItems}
+            isMobile={isMobile}
+            loading={sortLoading}
+          />
+        ) : episodeList?.length ? (
           <ResponsiveTable
             pagination={{
               ...pagination,
@@ -1787,57 +1989,6 @@ export const EpisodeDetail = () => {
           </Form.Item>
         </Form>
       </Modal>
-      <Modal
-        title={t('episodePage.resetPreviewTitle', { title: animeDetail.title })}
-        open={resetOpen}
-        onOk={handleResetMainEpisode}
-        confirmLoading={resetLoading}
-        cancelText={t('common.cancel')}
-        okText={t('episodePage.btnConfirmExec')}
-        onCancel={() => setResetOpen(false)}
-        zIndex={100}
-      >
-        <div>
-          <Typography.Text className="mb-2">{t('episodePage.resetPreviewDesc')}</Typography.Text>
-          <ul>
-            <li>
-              <Typography.Text>
-                {t('episodePage.avgCommentCount')}<strong>{resetInfo?.average?.toFixed(2)}</strong>
-              </Typography.Text>
-            </li>
-            <li>
-              <Typography.Text>
-                {t('episodePage.estimateDelete')}
-                <span className="text-red-400 font-bold">
-                  {resetInfo?.toDelete?.length}
-                </span>{' '}
-                / {episodeList.length}
-              </Typography.Text>
-            </li>
-            <li>
-              <Typography.Text>
-                {t('episodePage.estimateKeep')}
-                <span className="text-green-500 font-bold">
-                  {resetInfo?.toKeep?.length}
-                </span>{' '}
-                / {episodeList.length}
-              </Typography.Text>
-            </li>
-          </ul>
-        </div>
-        <div className="my-4 text-sm font-semibold">
-          <Typography.Text>{t('episodePage.previewKeepHint')}</Typography.Text>
-        </div>
-        <Table
-          className="library-table"
-          pagination={false}
-          size="small"
-          dataSource={resetInfo?.toKeep?.slice(0, 80) ?? []}
-          columns={keepColumns}
-          rowKey={'episodeId'}
-          scroll={{ x: '100%' }}
-        />
-      </Modal>
       {/* 批量编辑弹窗 */}
       <Modal
         title={t('episodePage.batchEditTitle')}
@@ -2256,6 +2407,129 @@ export const EpisodeDetail = () => {
         episodes={episodeList}
         sourceInfo={sourceInfo}
       />
+
+      {/* XML 修复工具弹窗 */}
+      <Modal
+        title={<span><ToolOutlined className="mr-2" />{t('episodePage.xmlRepairModalTitle')}</span>}
+        open={xmlRepairOpen}
+        onCancel={() => !xmlRepairLoading && setXmlRepairOpen(false)}
+        footer={[
+          <Button
+            key="close"
+            onClick={() => setXmlRepairOpen(false)}
+            disabled={xmlRepairLoading}
+          >
+            {t('common.cancel')}
+          </Button>,
+          <Button
+            key="fix"
+            type="primary"
+            disabled={
+              xmlRepairLoading ||
+              !xmlRepairRows.some(r => r.status === 'repairable')
+            }
+            onClick={handleFixXml}
+          >
+            {t('episodePage.xmlRepairBtnFix', {
+              count: xmlRepairRows.filter(r => r.status === 'repairable').length,
+            })}
+          </Button>,
+        ]}
+        width={640}
+      >
+        {/* 进度汇总条 */}
+        {xmlRepairRows.length > 0 && (
+          <div className="flex items-center gap-4 mb-3 text-sm text-gray-500">
+            {xmlRepairLoading ? (
+              <span className="flex items-center gap-1">
+                <LoadingOutlined className="text-blue-500" />
+                <span>{t('episodePage.xmlRepairDetecting')}</span>
+              </span>
+            ) : (
+              <>
+                <span className="text-green-600">
+                  {t('episodePage.xmlRepairOk')}: {xmlRepairRows.filter(r => r.status === 'ok').length}
+                </span>
+                <span className="text-orange-500">
+                  {t('episodePage.xmlRepairRepairable')}: {xmlRepairRows.filter(r => r.status === 'repairable').length}
+                </span>
+                <span className="text-red-500">
+                  {t('episodePage.xmlRepairBroken')}: {xmlRepairRows.filter(r => r.status === 'broken').length}
+                </span>
+                <span className="text-gray-400">
+                  {t('episodePage.xmlRepairMissing')}: {xmlRepairRows.filter(r => r.status === 'missing').length}
+                </span>
+              </>
+            )}
+          </div>
+        )}
+        {/* 每集状态列表 */}
+        <div className="max-h-[420px] overflow-y-auto space-y-1 pr-1">
+          {xmlRepairRows.map(row => {
+            const isPending = row.status === 'pending'
+            const isChecking = row.status === 'checking'
+            const isOk = row.status === 'ok'
+            const isRepairable = row.status === 'repairable'
+            const isBroken = row.status === 'broken'
+            const isMissing = row.status === 'missing'
+            return (
+              <div
+                key={row.id}
+                className={`flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors ${
+                  isOk ? 'bg-green-50' :
+                  isRepairable ? 'bg-orange-50' :
+                  isBroken ? 'bg-red-50' :
+                  isMissing ? 'bg-gray-50' :
+                  isChecking ? 'bg-blue-50' :
+                  'bg-gray-50'
+                }`}
+              >
+                {/* 状态图标 */}
+                <span className="flex-shrink-0 w-5 text-center">
+                  {isPending && <ClockCircleOutlined className="text-gray-300" />}
+                  {isChecking && <LoadingOutlined className="text-blue-400" />}
+                  {isOk && <CheckCircleOutlined className="text-green-500" />}
+                  {isRepairable && <ExclamationCircleOutlined className="text-orange-500" />}
+                  {isBroken && <ExclamationCircleOutlined className="text-red-500" />}
+                  {isMissing && <span className="text-gray-300">—</span>}
+                </span>
+                {/* 集号 */}
+                <span className="flex-shrink-0 font-mono text-xs text-gray-500 w-8">
+                  E{row.episodeIndex}
+                </span>
+                {/* 集名 */}
+                <span className={`flex-1 truncate ${isOk ? 'text-gray-600' : isChecking || isPending ? 'text-gray-400' : 'text-gray-800'}`}
+                  title={row.episodeTitle}>
+                  {row.episodeTitle}
+                </span>
+                {/* 状态文字 / 修复信息 */}
+                <span className={`flex-shrink-0 text-xs ${
+                  isPending ? 'text-gray-300' :
+                  isChecking ? 'text-blue-400' :
+                  isOk ? 'text-green-500' :
+                  isRepairable ? 'text-orange-500' :
+                  isBroken ? 'text-red-500' :
+                  'text-gray-400'
+                }`}>
+                  {isPending && t('episodePage.xmlRepairPending')}
+                  {isChecking && t('episodePage.xmlRepairChecking')}
+                  {isOk && t('episodePage.xmlRepairOk')}
+                  {isRepairable && (row.repairInfo || t('episodePage.xmlRepairRepairable'))}
+                  {isBroken && t('episodePage.xmlRepairBroken')}
+                  {isMissing && t('episodePage.xmlRepairMissing')}
+                </span>
+              </div>
+            )
+          })}
+        </div>
+        {/* 全部正常提示 */}
+        {!xmlRepairLoading && xmlRepairRows.length > 0 &&
+          xmlRepairRows.every(r => r.status === 'ok') && (
+          <div className="text-center py-2 text-green-600 text-sm mt-2">
+            {t('episodePage.xmlRepairAllOk')}
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }

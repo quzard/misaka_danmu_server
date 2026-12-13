@@ -1,54 +1,43 @@
-"""fork 修的几处数据一致性问题的测试。在 misaka 镜像的一次性容器里运行，用 MySQL 里的临时数据库，跑完删除。
-
-- 合并作品（关联）的冲突解决路径：源编号冲突、选「保留源分集」时不再失败，也不留下错位或丢失的弹幕文件
-- 弹幕文件丢失时，刷新即使条数没增加也照常写入
-- 海报按内容命名：同一张图重复下载只存一份
-
-用法: python /t/test_robustness.py
-环境变量: MYSQL_ROOT_PASSWORD
-"""
-import asyncio
+"""数据一致性、原子文件替换、自动更新防护与无流控开关回归测试（v2.9.5）。"""
+import io
 import os
-import sys
-import traceback
-from datetime import datetime
+import shutil
+from datetime import datetime, timedelta
+from pathlib import Path
 
-sys.path.insert(0, "/app")
-import src.services  # noqa: E402,F401  与应用启动时的导入顺序一致
+import pytest
+from PIL import Image
+from sqlalchemy import select
 
-import httpx  # noqa: E402
-from sqlalchemy import select, text  # noqa: E402
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker  # noqa: E402
+from src.core.timezone import get_now
+from src.db.orm_models import Anime, AnimeSource, Config, Episode, RateLimitState
+from src.rate_limiter_disabled import RateLimiter as DisabledRateLimiter
+from src.schemas.control.reassociation import EpisodeResolution, ProviderResolution, ReassociationResolveRequest
+from src.schemas.import_schemas import DanmakuEpisodeCreate
+from src.services.file_storage_service import FileStorageService
+from src.workflows import danmaku_import, image_download
+from src.workflows.reassociation_flow import (
+    reassociate_anime_sources_flow,
+    reassociate_episodes_with_resolution_flow,
+)
+from src.workflows.scraper_resources import auto_update
 
-from src.db import models  # noqa: E402
-from src.db.crud import reassociation as R  # noqa: E402
-from src.db.crud import danmaku as D  # noqa: E402
-from src.db.orm_models import Base, Anime, AnimeSource, Episode  # noqa: E402
-from src.utils import image_utils  # noqa: E402
-
-DB = "danmuapi_forktest_rb"
-URL = "mysql+asyncmy://root:%s@mysql:3306/" % os.environ["MYSQL_ROOT_PASSWORD"]
 NOW = datetime(2026, 9, 29)
-results = []
 
 
-def check(name, cond, detail=""):
-    results.append((name, bool(cond), detail))
-    print(("  ok   " if cond else "  FAIL ") + name + ((" | " + str(detail)) if detail and not cond else ""))
+def _png_bytes(color: tuple[int, int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color).save(buf, format="PNG")
+    return buf.getvalue()
 
 
-async def reset(engine):
-    async with engine.begin() as c:
-        await c.run_sync(Base.metadata.drop_all)
-        await c.run_sync(Base.metadata.create_all)
-    for p in D.DANMAKU_BASE_DIR.rglob("*.xml"):
-        p.unlink()
-
-
-async def seed(sf, episodes):
-    """目标作品 1：bilibili(1)、tencent(2)；源作品 2：iqiyi(1)、bilibili(2)。episodes: [(分集 id, 源 id, 集号)]"""
-    async with sf() as s:
-        s.add_all([Anime(id=1, title="目标", season=1, createdAt=NOW), Anime(id=2, title="源", season=1, createdAt=NOW)])
+async def _seed_reassociation(db_env, episodes):
+    """目标作品 1: bilibili(10), tencent(30); 源作品 2: iqiyi(20), bilibili(11)。"""
+    async with db_env.sf() as s:
+        s.add_all([
+            Anime(id=1, title="目标", season=1, createdAt=NOW),
+            Anime(id=2, title="源", season=1, createdAt=NOW),
+        ])
         await s.flush()
         s.add_all([
             AnimeSource(id=10, animeId=1, sourceOrder=1, providerName="bilibili", mediaId="b1", createdAt=NOW),
@@ -59,135 +48,282 @@ async def seed(sf, episodes):
         await s.flush()
         for eid, sid, idx in episodes:
             aid = 1 if sid in (10, 30) else 2
-            p = D.DANMAKU_BASE_DIR / str(aid) / f"{eid}.xml"
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text("<i>%d</i>" % eid)
-            s.add(Episode(id=eid, sourceId=sid, title="e", episodeIndex=idx, commentCount=1,
-                          danmakuFilePath=f"/app/config/danmaku/{aid}/{eid}.xml"))
+            path = db_env.danmaku_dir / str(aid) / f"{eid}.xml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"<i><d p='1.0,1,25,16777215,0,0,0,1'>ep{eid}</d></i>", encoding="utf-8")
+            s.add(
+                Episode(
+                    id=eid,
+                    sourceId=sid,
+                    title="e",
+                    episodeIndex=idx,
+                    commentCount=1,
+                    danmakuFilePath=f"/app/config/danmaku/{aid}/{eid}.xml",
+                )
+            )
         await s.commit()
 
 
-async def state(sf):
-    """返回 (剩下的作品 id, 路径指向不存在文件的分集, 没被引用的文件, 各分集 {id: (作品, 源, 集号)})"""
-    async with sf() as s:
-        rows = (await s.execute(select(Episode.id, Episode.danmakuFilePath, Episode.episodeIndex, AnimeSource.animeId, AnimeSource.providerName)
-                                .join(AnimeSource, Episode.sourceId == AnimeSource.id))).all()
+async def _reassociation_state(db_env):
+    async with db_env.sf() as s:
+        rows = (
+            await s.execute(
+                select(Episode.id, Episode.danmakuFilePath, Episode.episodeIndex, AnimeSource.animeId, AnimeSource.providerName)
+                .join(AnimeSource, Episode.sourceId == AnimeSource.id)
+            )
+        ).all()
         animes = sorted(a for (a,) in (await s.execute(select(Anime.id))).all())
     refs = {r.danmakuFilePath.split("/danmaku/")[1] for r in rows}
-    files = {str(p.relative_to(D.DANMAKU_BASE_DIR)) for p in D.DANMAKU_BASE_DIR.rglob("*.xml")}
+    files = {str(p.relative_to(db_env.danmaku_dir)) for p in db_env.danmaku_dir.rglob("*.xml")}
     return animes, sorted(refs - files), sorted(files - refs), {r.id: (r.animeId, r.providerName, r.episodeIndex) for r in rows}
 
 
-async def reassociation_tests(engine, sf):
-    print("== 合并作品：冲突解决路径")
-    # 源编号冲突：iqiyi 移到目标后与 tencent 的编号撞上（旧代码报 Duplicate entry，且弹幕文件已被挪走）
-    await reset(engine)
-    await seed(sf, [(25000001010001, 10, 1), (25000001020001, 30, 1), (25000002010001, 20, 1), (25000002020002, 11, 2)])
-    req = models.ReassociationResolveRequest(targetAnimeId=1, resolutions=[models.ProviderResolution(providerName="bilibili", episodeResolutions=[])])
-    async with sf() as s:
-        ok = await R.reassociate_anime_sources_with_resolution(s, 2, req)
-    animes, missing, orphans, eps = await state(sf)
-    check("源编号冲突：合并成功", ok and animes == [1], (ok, animes))
-    check("源编号冲突：没有丢失或错位的弹幕文件", not missing and not orphans, (missing, orphans))
-    check("源编号冲突：各分集都归到目标作品", all(a == 1 for a, _, _ in eps.values()), eps)
-
-    # 保留源分集：同一集号两边都有，选保留源（旧代码报 Duplicate entry，且目标分集的文件已被删掉）
-    await reset(engine)
-    await seed(sf, [(25000001010001, 10, 1), (25000001020001, 30, 1), (25000002020001, 11, 1)])
-    req = models.ReassociationResolveRequest(targetAnimeId=1, resolutions=[models.ProviderResolution(
-        providerName="bilibili", episodeResolutions=[models.EpisodeResolution(episodeIndex=1, keepSource=True)])])
-    async with sf() as s:
-        ok = await R.reassociate_anime_sources_with_resolution(s, 2, req)
-    animes, missing, orphans, eps = await state(sf)
-    check("保留源分集：合并成功", ok and animes == [1], (ok, animes))
-    check("保留源分集：留下的是源分集", 25000002020001 in eps and 25000001010001 not in eps, eps)
-    check("保留源分集：没有丢失或错位的弹幕文件", not missing and not orphans, (missing, orphans))
-
-    print("== 合并作品：普通路径")
-    await reset(engine)
-    await seed(sf, [(25000001010001, 10, 1), (25000001020001, 30, 1), (25000002010001, 20, 1), (25000002020002, 11, 2)])
-    async with sf() as s:
-        ok = await R.reassociate_anime_sources(s, 2, 1)
-    animes, missing, orphans, eps = await state(sf)
-    check("普通路径：合并成功且文件一致", ok and animes == [1] and not missing and not orphans, (ok, animes, missing, orphans))
+@pytest.mark.asyncio
+async def test_reassociation_conflict_source_order(db_env):
+    await _seed_reassociation(
+        db_env,
+        [(25000001010001, 10, 1), (25000001020001, 30, 1), (25000002010001, 20, 1), (25000002020002, 11, 2)],
+    )
+    req = ReassociationResolveRequest(
+        targetAnimeId=1,
+        resolutions=[ProviderResolution(providerName="bilibili", episodeResolutions=[])],
+    )
+    ok = await reassociate_episodes_with_resolution_flow(2, req)
+    animes, missing, orphans, eps = await _reassociation_state(db_env)
+    assert ok and animes == [1]
+    assert not missing and not orphans
+    assert all(anime_id == 1 for anime_id, _, _ in eps.values())
 
 
-async def refresh_tests(engine, sf):
-    print("== 弹幕文件丢失时的刷新")
-    await reset(engine)
-    async with sf() as s:
+@pytest.mark.asyncio
+async def test_reassociation_conflict_keep_source(db_env):
+    await _seed_reassociation(
+        db_env,
+        [(25000001010001, 10, 1), (25000001020001, 30, 1), (25000002020001, 11, 1)],
+    )
+    req = ReassociationResolveRequest(
+        targetAnimeId=1,
+        resolutions=[
+            ProviderResolution(
+                providerName="bilibili",
+                episodeResolutions=[EpisodeResolution(episodeIndex=1, keepSource=True)],
+            )
+        ],
+    )
+    ok = await reassociate_episodes_with_resolution_flow(2, req)
+    animes, missing, orphans, eps = await _reassociation_state(db_env)
+    assert ok and animes == [1]
+    assert 25000002020001 in eps and 25000001010001 not in eps
+    assert not missing and not orphans
+
+
+@pytest.mark.asyncio
+async def test_reassociation_normal_merge(db_env):
+    await _seed_reassociation(
+        db_env,
+        [(25000001010001, 10, 1), (25000001020001, 30, 1), (25000002010001, 20, 1), (25000002020002, 11, 2)],
+    )
+    ok = await reassociate_anime_sources_flow(2, 1)
+    animes, missing, orphans, _ = await _reassociation_state(db_env)
+    assert ok and animes == [1]
+    assert not missing and not orphans
+
+
+@pytest.mark.asyncio
+async def test_danmaku_missing_file_self_heals(db_env):
+    async with db_env.sf() as s:
         s.add(Anime(id=40, title="T", season=1, createdAt=NOW))
         await s.flush()
         s.add(AnimeSource(id=51, animeId=40, sourceOrder=1, providerName="iqiyi", mediaId="i", createdAt=NOW))
         await s.flush()
-        # 库里记着路径和 5 条，文件不存在
-        s.add(Episode(id=25000040010001, sourceId=51, title="e", episodeIndex=1, commentCount=5,
-                      danmakuFilePath="/app/config/danmaku/40/25000040010001.xml"))
+        # 库里记着路径和 5 条，磁盘文件不存在
+        s.add(
+            Episode(
+                id=25000040010001,
+                sourceId=51,
+                title="e",
+                episodeIndex=1,
+                providerEpisodeId="ep-iqiyi-1",
+                commentCount=5,
+                danmakuFilePath="/app/config/danmaku/40/25000040010001.xml",
+            )
+        )
         await s.commit()
+
     comments = [{"cid": i, "p": f"{i}.0,1,16777215,[iqiyi]", "m": f"c{i}"} for i in range(3)]
-    async with sf() as s:
-        added = await D.save_danmaku_for_episode(s, 25000040010001, comments, None)
+    added = await danmaku_import.save_danmaku_for_episode(25000040010001, comments, db_env.cfg)
+    target_file = db_env.danmaku_dir / "40" / "25000040010001.xml"
+    assert added == 3 and target_file.is_file()
+
+    # 文件存在时条数未增加仍按原逻辑跳过
+    skipped = await danmaku_import.save_danmaku_for_episode(25000040010001, comments[:2], db_env.cfg)
+    assert skipped == 0
+
+    # 删掉文件后走 import_if_increased=True 路径，同样触发丢失自愈
+    target_file.unlink()
+    rehealed = await danmaku_import.save_danmaku_for_episode(
+        None,
+        comments[:2],
+        db_env.cfg,
+        create_episode=DanmakuEpisodeCreate(
+            anime_id=40,
+            source_id=51,
+            episode_index=1,
+            title="e",
+            provider_episode_id="ep-iqiyi-1",
+        ),
+        import_if_increased=True,
+    )
+    assert rehealed == 2 and target_file.is_file()
+
+
+@pytest.mark.asyncio
+async def test_image_download_content_addressed_dedup(db_env, monkeypatch):
+    payload = {"a": _png_bytes((255, 0, 0)), "b": _png_bytes((0, 128, 255))}
+
+    async def fake_fetch_image(image_url, **_kw):
+        key = image_url.rsplit("/", 1)[-1]
+        return payload[key], "image/png"
+
+    monkeypatch.setattr(image_download, "fetch_image", fake_fetch_image)
+    image_dir = db_env.config_dir / "image"
+    before = set(image_dir.glob("*"))
+
+    p1 = await image_download.download_image("http://img.test/a")
+    p2 = await image_download.download_image("http://img.test/a")
+    p3 = await image_download.download_image("http://img.test/b")
+    created = set(image_dir.glob("*")) - before
+
+    assert p1 and p1 == p2 and p1.endswith(".webp")
+    assert p3 and p3 != p1 and p3.endswith(".webp")
+    assert len(created) == 2
+
+
+def test_resource_copy2_atomic_replace_new_inode(tmp_path, monkeypatch):
+    src1 = tmp_path / "mod_v1.so"
+    src2 = tmp_path / "mod_v2.so"
+    dst = tmp_path / "scrapers" / "mod.so"
+    src1.write_bytes(b"ELF-v1")
+    src2.write_bytes(b"ELF-v2-longer")
+    src2.chmod(0o755)
+
+    FileStorageService.resource_copy2(src1, dst)
+    ino1 = os.stat(dst).st_ino
+    assert dst.read_bytes() == b"ELF-v1"
+
+    # 覆盖已存在的目标文件：必须换新 inode（os.replace），不原地截断
+    FileStorageService.resource_copy2(src2, dst)
+    ino2 = os.stat(dst).st_ino
+    assert ino2 != ino1
+    assert dst.read_bytes() == b"ELF-v2-longer"
+    assert list(dst.parent.glob("*.tmp")) == []
+
+    # 复制异常时应清理临时文件并保留原文件
+    def boom(src, tmp):
+        Path(tmp).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(shutil, "copy2", boom)
+    with pytest.raises(OSError, match="disk full"):
+        FileStorageService.resource_copy2(src1, dst)
+    assert dst.read_bytes() == b"ELF-v2-longer"
+    assert list(dst.parent.glob("*.tmp")) == []
+
+
+@pytest.mark.asyncio
+async def test_auto_update_no_docker_socket_and_stale_tmp_cleanup(db_env, tmp_path, monkeypatch):
+    async with db_env.sf() as s:
+        s.add(Config(configKey="scraper_resource_repo", configValue="https://github.com/example/repo"))
         await s.commit()
-    f = D.DANMAKU_BASE_DIR / "40" / "25000040010001.xml"
-    check("文件丢失：条数没增加也照常写入", added == 3 and f.exists(), (added, f.exists()))
-    async with sf() as s:
-        added = await D.save_danmaku_for_episode(s, 25000040010001, comments[:2], None)
+
+    restart_called = []
+
+    async def fake_restart(*_a, **_kw):
+        restart_called.append(True)
+
+    monkeypatch.setattr(auto_update, "get_scraper_manager", lambda: object())
+    monkeypatch.setattr(auto_update, "_get_local_version", lambda: _async_val("1.0.0"))
+    monkeypatch.setattr(auto_update, "_get_proxy_config", lambda *_a: _async_val(None))
+    monkeypatch.setattr(auto_update, "_get_repo_headers", lambda *_a: _async_val(({}, None, None)))
+    monkeypatch.setattr(auto_update, "_build_base_url", lambda *_a: "https://example.com")
+    monkeypatch.setattr(auto_update, "_fetch_remote_manifest", lambda *_a: _async_val({"version": "2.0.0"}))
+    monkeypatch.setattr(auto_update, "_verify_backup_version", lambda *_a: True)
+    monkeypatch.setattr(auto_update, "is_docker_socket_available", lambda: False)
+    monkeypatch.setattr(auto_update, "is_running_in_docker", lambda: True)
+    monkeypatch.setattr(auto_update, "_restart_to_apply_backup", fake_restart)
+    monkeypatch.setattr(auto_update.VersionComparator, "should_update", staticmethod(lambda **_kw: (False, "up-to-date")))
+
+    await auto_update.scraper_auto_update_handler(None)
+    assert restart_called == []
+
+    # 校验 _perform_update 清理遗留 auto_update* 临时目录
+    temp_base = tmp_path / "temp_dl"
+    stale_dir = temp_base / "auto_update_999"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "stale.so").write_bytes(b"old")
+
+    monkeypatch.setattr(auto_update, "_get_temp_download_base_dir", lambda: temp_base)
+    monkeypatch.setattr(auto_update, "get_platform_key", lambda: "linux-amd64")
+    monkeypatch.setattr(auto_update, "get_platform_info", lambda: ("linux", "amd64"))
+
+    async def stop_after_mkdir(**_kw):
+        assert not stale_dir.exists()
+        return "failed"
+
+    monkeypatch.setattr(auto_update, "_download_single_scraper", stop_after_mkdir)
+    await auto_update._perform_update(
+        app=None,
+        manifest_data={"version": "2.0.0", "resources": {"demo": {}}},
+        base_url="https://example.com",
+        headers={},
+        proxy_to_use=None,
+        local_version="1.0.0",
+        remote_version="2.0.0",
+        repo_info=None,
+    )
+    assert not stale_dir.exists()
+
+
+async def _async_val(val):
+    return val
+
+
+@pytest.mark.asyncio
+async def test_disabled_rate_limiter_contract(db_env):
+    limiter = DisabledRateLimiter(db_env.db, None)
+    assert limiter.enabled is False
+    assert limiter.global_limit == 10000
+    assert limiter.global_period_seconds == 3600
+    assert limiter.fallback_limit == 50
+    assert limiter._verification_failed is False
+
+    await limiter.check("bilibili")
+    assert limiter.get_status() == {"enabled": False, "globalUsed": 1, "globalLimit": 10000}
+
+    # 状态检查哨兵不增加计数
+    await limiter.check("__control_api_status_check__")
+    await limiter.check("__ui_status_check__")
+    assert limiter.get_status()["globalUsed"] == 1
+
+    await limiter.check_fallback("search", "tencent")
+    async with db_env.sf() as s:
+        states = {r.providerName: r for r in (await s.execute(select(RateLimitState))).scalars().all()}
+    assert states["bilibili"].requestCount == 1
+    assert states["__global__"].requestCount == 1
+    assert states["__fallback_search__"].requestCount == 1
+    assert states["tencent"].requestCount == 1
+
+    # 过期周期后下次 check 重置全部计数
+    async with db_env.sf() as s:
+        g = await s.get(RateLimitState, "__global__")
+        g.lastResetTime = get_now() - timedelta(seconds=3601)
         await s.commit()
-    check("文件还在：条数没增加照旧跳过", added == 0, added)
 
-
-async def image_tests(sf):
-    print("== 海报按内容命名")
-    payload = {"a": b"\x89PNG-poster-a", "b": b"\x89PNG-poster-b"}
-
-    def handler(request):
-        return httpx.Response(200, content=payload[request.url.path.strip("/")], headers={"content-type": "image/png"})
-
-    real_client = httpx.AsyncClient
-
-    def fake_client(**kw):
-        kw.pop("proxy", None)
-        return real_client(transport=httpx.MockTransport(handler), **kw)
-
-    image_utils.httpx.AsyncClient = fake_client
-    try:
-        before = set(image_utils.IMAGE_DIR.glob("*")) if image_utils.IMAGE_DIR.exists() else set()
-        async with sf() as s:
-            p1 = await image_utils.download_image("http://img.test/a", s, None)
-            p2 = await image_utils.download_image("http://img.test/a", s, None)
-            p3 = await image_utils.download_image("http://img.test/b", s, None)
-        new = set(image_utils.IMAGE_DIR.glob("*")) - before
-        check("同一张图两次下载得到同一个路径", p1 and p1 == p2, (p1, p2))
-        check("不同的图得到不同的路径", p3 and p3 != p1, (p1, p3))
-        check("只多存了两个文件", len(new) == 2, sorted(str(x) for x in new))
-    finally:
-        image_utils.httpx.AsyncClient = real_client
-
-
-async def main():
-    admin = create_async_engine(URL, isolation_level="AUTOCOMMIT")
-    async with admin.connect() as c:
-        await c.execute(text("DROP DATABASE IF EXISTS %s" % DB))
-        await c.execute(text("CREATE DATABASE %s CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci" % DB))
-    engine = create_async_engine(URL + DB + "?charset=utf8mb4")
-    sf = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        await reassociation_tests(engine, sf)
-        await refresh_tests(engine, sf)
-        await image_tests(sf)
-    except Exception:
-        traceback.print_exc()
-        results.append(("测试中途异常", False, ""))
-    finally:
-        await engine.dispose()
-        async with admin.connect() as c:
-            await c.execute(text("DROP DATABASE IF EXISTS %s" % DB))
-        await admin.dispose()
-    failed = [r for r in results if not r[1]]
-    print("\n共 %d 项，失败 %d 项" % (len(results), len(failed)))
-    for name, _, detail in failed:
-        print("  FAIL", name, detail)
-    sys.exit(1 if failed else 0)
-
-
-asyncio.run(main())
+    await limiter.check("iqiyi")
+    async with db_env.sf() as s:
+        states_after = {r.providerName: r for r in (await s.execute(select(RateLimitState))).scalars().all()}
+    assert states_after["bilibili"].requestCount == 0
+    assert states_after["iqiyi"].requestCount == 1
+    assert states_after["__global__"].requestCount == 1
+    assert limiter.get_status()["globalUsed"] == 1
+    assert await limiter.get_global_limit_status() == (False, 0.0)
