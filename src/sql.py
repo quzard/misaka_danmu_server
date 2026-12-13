@@ -21,7 +21,7 @@ sys.path.insert(0, str(project_root))
 from sqlalchemy import text, inspect as sa_inspect
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncEngine
 
-from src.db import _get_db_url
+from src.db import _get_db_url, _get_connect_args
 from src.core.config import settings
 
 # ── 危险 SQL 关键词 ──
@@ -359,7 +359,7 @@ async def _main(args):
         print(f"❌ {e}")
         return
 
-    engine = create_async_engine(db_url, echo=False)
+    engine = create_async_engine(db_url, echo=False, connect_args=_get_connect_args())
     console = SqlConsole(engine)
     await console.init()
 

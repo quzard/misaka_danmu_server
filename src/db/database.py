@@ -2,20 +2,39 @@
 # get_session_factory 由本文件自身定义（见下方），不得从 service_container 导入。
 # 注意：不得在模块顶层导入 src.db.crud —— crud 已废弃，且其包内部会 import 本模块，
 #      顶层导入会形成循环导入。数据访问统一走 repositories。
+import inspect
 import logging
+import platform
+import re
+from typing import Any, Optional, Tuple
+
 from fastapi import FastAPI, Request
+from sqlalchemy import NullPool, text
 from sqlalchemy.engine.url import URL
-from sqlalchemy import NullPool
+from sqlalchemy.exc import DBAPIError, OperationalError # Import specific SQLAlchemy exceptions
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
-from sqlalchemy import text
-from sqlalchemy.exc import OperationalError, DBAPIError # Import specific SQLAlchemy exceptions
+
+try:
+    import asyncmy as _asyncmy
+    try:
+        import asyncmy.version as _asyncmy_version # noqa: F401
+    except ImportError:
+        pass
+except ImportError:
+    _asyncmy = None
+
 from src.core.config import settings
+from src.core.timezone import get_app_timezone, get_now, get_timezone_offset_str
+from .db_maintainer import sync_database_schema
+from .migrations import mark_all_migrations_done, run_migrations
 from .orm_models import Base # type: ignore
-from src.core.timezone import get_app_timezone, get_timezone_offset_str, get_now
-from .migrations import run_migrations
 # 使用模块级日志记录器
 logger = logging.getLogger(__name__)
+
+_UNSET = object()
+_VERSION_PART_RE = re.compile(r"^\d+")
+_ASYNCMY_ALLOW_PUBLIC_KEY_RETRIEVAL_MIN_VERSION: Tuple[int, int, int] = (0, 3, 0)
 
 
 class DatabaseStartupError(Exception):
@@ -65,7 +84,6 @@ def _get_db_url(include_db_name: bool = True, for_server: bool = False) -> URL:
         # Windows 上 asyncmy 的 Cython 编译版本存在 C unsigned long 32位溢出 bug
         # (read_uint64 在 Windows C ABI 中 unsigned long 只有 4 字节)
         # 使用纯 Python 的 aiomysql 作为后备驱动，避免此问题
-        import platform
         if platform.system() == "Windows":
             drivername = "mysql+aiomysql"
         else:
@@ -90,20 +108,138 @@ def _get_db_url(include_db_name: bool = True, for_server: bool = False) -> URL:
         host=settings.database.host, port=settings.database.port, database=database, query=query,
     )
 
+def _parse_version_tuple(version: Any) -> Optional[Tuple[int, int, int]]:
+    """将版本号字符串解析为三元整数元组，无法解析时返回 None。"""
+    if not isinstance(version, str):
+        return None
+    stripped = version.strip()
+    if not stripped:
+        return None
+
+    parts: list[int] = []
+    for segment in stripped.split(".")[:3]:
+        match = _VERSION_PART_RE.match(segment)
+        if match is None:
+            break
+        parts.append(int(match.group(0)))
+
+    if not parts:
+        return None
+    while len(parts) < 3:
+        parts.append(0)
+    return parts[0], parts[1], parts[2]
+
+
+def _get_asyncmy_version(asyncmy_module: Any) -> Optional[str]:
+    """获取 asyncmy 模块版本号字符串；兼容顶层无 __version__ 的发行包。"""
+    if asyncmy_module is None:
+        return None
+
+    version_submod = getattr(asyncmy_module, "version", None)
+    candidates = (
+        getattr(asyncmy_module, "__version__", None),
+        getattr(asyncmy_module, "__VERSION__", None),
+        getattr(version_submod, "__version__", None) if version_submod is not None else None,
+        getattr(version_submod, "__VERSION__", None) if version_submod is not None else None,
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate
+    return None
+
+
+def _callable_supports_kwarg(target: Any, param_name: str) -> Optional[bool]:
+    """
+    探测可调用对象是否支持指定关键字参数。
+
+    Returns:
+        True: 签名明确包含该关键字参数；
+        False: 签名包含具名关键字参数且不含 **kwargs，明确不支持该参数；
+        None: 无法获取签名、存在 **kwargs 包装或仅空签名，无法可靠判定。
+    """
+    if target is None:
+        return None
+
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return None
+
+    param = sig.parameters.get(param_name)
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return None
+
+    if any(
+        p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        for p in sig.parameters.values()
+    ):
+        return False
+
+    return None
+
+
+def _asyncmy_supports_allow_public_key_retrieval(asyncmy_module: Any = _UNSET) -> bool:
+    """
+    判断当前 asyncmy 是否支持 allow_public_key_retrieval 参数。
+
+    why: asyncmy 0.3.0 将 allow_public_key_retrieval 默认值改为 False，
+    在内网非 TLS 连接 MySQL 8.0+/8.4 时会触发 OperationalError(2061)；
+    但 asyncmy 0.2.x 无此参数，传入会报 TypeError。优先通过签名探测，
+    Cython 扩展未暴露可用签名时回退为版本号 >= (0, 3, 0) 判定。
+    """
+    mod = _asyncmy if asyncmy_module is _UNSET else asyncmy_module
+    if mod is None:
+        return False
+
+    connect_support = _callable_supports_kwarg(
+        getattr(mod, "connect", None),
+        "allow_public_key_retrieval",
+    )
+    if connect_support is not None:
+        return connect_support
+
+    conn_cls = getattr(mod, "Connection", None)
+    if conn_cls is None:
+        conn_cls = getattr(getattr(mod, "connection", None), "Connection", None)
+    conn_support = _callable_supports_kwarg(conn_cls, "allow_public_key_retrieval")
+    if conn_support is not None:
+        return conn_support
+
+    version_tuple = _parse_version_tuple(_get_asyncmy_version(mod))
+    return (
+        version_tuple is not None
+        and version_tuple >= _ASYNCMY_ALLOW_PUBLIC_KEY_RETRIEVAL_MIN_VERSION
+    )
+
+
 def _get_connect_args() -> dict:
     """
-    根据数据库类型生成驱动层的网络超时参数（connect_args）。
+    根据数据库类型生成驱动层的连接参数（connect_args）。
 
-    why: pool_pre_ping 只在"借出连接的瞬间"检测存活，无法防止连接被借出后、
-    在请求/事务执行途中被服务端(wait_timeout)或网络抖动掐断。给驱动加上
-    连接/命令超时，可以让卡死的网络操作快速失败并释放，避免长时间挂起，
-    是缓解 MySQL(asyncmy/aiomysql) 与 PG(asyncpg) 连接失效错误的关键一环。
+    why:
+    1. pool_pre_ping 只在"借出连接的瞬间"检测存活，无法防止连接被借出后、
+       在请求/事务执行途中被服务端(wait_timeout)或网络抖动掐断。给驱动加上
+       连接/命令超时，可以让卡死的网络操作快速失败并释放，避免长时间挂起，
+       是缓解 MySQL(asyncmy/aiomysql) 与 PG(asyncpg) 连接失效错误的关键一环。
+    2. asyncmy 0.3.0+ 默认 allow_public_key_retrieval=False，内网非 TLS 连接
+       MySQL 8.0+/8.4 caching_sha2_password 时会触发 OperationalError(2061)；
+       仅在使用 mysql+asyncmy 且驱动支持该参数时注入 allow_public_key_retrieval=True，
+       确保不破坏 asyncmy 0.2.x 与 Windows aiomysql。
     """
     db_type = get_db_type()
 
     if db_type == "mysql":
         # asyncmy 与 aiomysql 均支持 connect_timeout（建立连接的超时，单位秒）
-        return {"connect_timeout": 10}
+        connect_args: dict[str, Any] = {"connect_timeout": 10}
+        if platform.system() != "Windows" and _asyncmy_supports_allow_public_key_retrieval():
+            connect_args["allow_public_key_retrieval"] = True
+        return connect_args
     elif db_type == "postgresql":
         # asyncpg dialect：timeout=建立连接超时；command_timeout=单条语句超时（秒）
         # command_timeout 设为 None 表示不限制单条语句，避免误杀正常的慢查询/长事务
@@ -219,10 +355,11 @@ async def _create_db_if_not_exists():
         logger.warning(f"不支持为数据库类型 '{db_type}' 自动创建数据库。请确保数据库已手动创建。")
         return
 
-    # 设置隔离级别以允许 DDL 语句
+    # 设置隔离级别以允许 DDL 语句，并透传驱动连接参数（含超时与公钥获取策略）
     engine_args = {
         "echo": False,
-        "isolation_level": "AUTOCOMMIT"
+        "isolation_level": "AUTOCOMMIT",
+        "connect_args": _get_connect_args(),
     }
 
     engine = create_async_engine(server_url, **engine_args)
@@ -293,9 +430,6 @@ async def _is_fresh_database(engine) -> bool:
 
 async def init_db_tables(app: FastAPI):
     """初始化数据库和表"""
-    from .db_maintainer import sync_database_schema
-    from .migrations import run_migrations, mark_all_migrations_done
-
     # 1. 确保数据库存在
     await _create_db_if_not_exists()
 
