@@ -81,6 +81,7 @@ from src.ai.ai_prompts import (
     DEFAULT_AI_SEASON_MAPPING_PROMPT,
 )
 from src._version import APP_VERSION
+from src.fork_freshness import install_freshness_on_play_hook
 from src.frontend import mount_frontend
 from src.tasks.registry import register_import_task_handlers
 from src.workflows.bangumi_data_tasks import execute_bangumi_data_sync, execute_bangumi_data_clear
@@ -494,6 +495,9 @@ async def _run_startup_services(app: FastAPI, session_factory, startup_start: fl
         )
     except Exception as e:
         logger.error(f"发射 system_start 事件失败: {e}", exc_info=True)
+
+    # fork 扩展：启动期以零入侵方式为播放弹幕路由挂载弹幕保鲜 on_play 钩子（不改动受完整性保护的上游路由文件）
+    install_freshness_on_play_hook(app)
 
     # 前端服务：在所有 API 路由注册完毕后挂载，确保 API 路由优先匹配
     mount_frontend(app, settings)

@@ -18,7 +18,7 @@
   - `IncrementalRefreshJob` 阶段 A 调用 `SubscriptionScanJob` 签名对齐；
   - `/api/ui/task-status/live` 鉴权与前端 `useTaskStatusSSE.js` Bearer 头及 401 熔断；
   - 外部日历 `DECIMAL` 评分读取与 `CacheService` / `DatabaseBackend` / `CacheRepository` 的 `Decimal` 等数据库类型 JSON 序列化。
-- `test_freshness.py`：弹幕保鲜（`src/fork_freshness.py`）、`/comment/{episodeId}` 路由层播放钩子（`src/api/dandan/comments.py`，确保不修改受上游 `rate_limiter.so` 完整性保护的 `src/workflows/danmaku/predownload_flow.py`）、内置轮询自动发现（`src/internal_tasks/fork_danmaku_freshness.py`）、`refresh_episode_task(..., config_service=...)` 签名一致，以及分集 URL 变更联动更新 `providerEpisodeId` 和标题（`src/db/repositories/episode.py`）。
+- `test_freshness.py`：弹幕保鲜（`src/fork_freshness.py`）、`install_freshness_on_play_hook(app)` 启动期零入侵挂载及真实 HTTP 端到端测试（验证 `/api/v2/comment/{episodeId}`、`/api/v1/comment/{episodeId}` 与 `dandan_router` 完整路径均触发 `on_play` 且保留鉴权/异常处理，同时确保 `predownload_flow.py` 与 `comments.py` 保持上游纯净）、内置轮询自动发现（`src/internal_tasks/fork_danmaku_freshness.py`）、`refresh_episode_task(..., config_service=...)` 签名一致，以及分集 URL 变更联动更新 `providerEpisodeId` 和标题（`src/db/repositories/episode.py`）。
 
 ## 运行方式
 

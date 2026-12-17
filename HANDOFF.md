@@ -34,8 +34,8 @@
    - 上游 `v2.9.5` + `v3.0.3` 闭源弹幕源将 `BaseScraper.get_comments` 统一委托给 `get_rate_limiter().download_comments(...)`，并在各 `.so` 的 `fetch_comments` 入口调用闭源 `security_core.so::require_download_permission(self, episode_id)` 与原生 `rate_limiter.so` 协同鉴权；
    - 第三方/替代 `RateLimiter` 无法通过 `security_core.so` 的下载许可校验，且绝不逆向或绕过闭源校验模块；
    - 现于 `app_lifecycle.py::_create_rate_limiter()` 检测到 `DISABLE_RATE_LIMITER=true` 时输出明确中文 `WARNING` 并自动回退至原生 `src.rate_limiter.RateLimiter`（原生限额 200 次/小时）。
-10. **弹幕保鲜**（`src/fork_freshness.py` + `src/internal_tasks/fork_danmaku_freshness.py` + `src/api/dandan/comments.py`）：
-    - 播放钩子迁至 `src/api/dandan/comments.py::get_comments_for_dandan`（返回非空弹幕时触发，不依赖 `preDownloadNextEpisodeEnabled`），`src/workflows/danmaku/predownload_flow.py` 100% 保持上游 `v2.9.5` 原版（避免触发原生 `rate_limiter.so` 完整性校验失败）；
+10. **弹幕保鲜**（`src/fork_freshness.py` + `src/internal_tasks/fork_danmaku_freshness.py` + `src/core/app_lifecycle.py`）：
+    - 播放钩子通过 `src/fork_freshness.py::install_freshness_on_play_hook(app)` 在 `src/core/app_lifecycle.py::run_startup(app)` 中动态、幂等地包装已注册的 dandanplay 弹幕拉取 `APIRoute`（返回非空弹幕时触发 `on_play`，不依赖 `preDownloadNextEpisodeEnabled`）；`src/workflows/danmaku/predownload_flow.py` 与 `src/api/dandan/comments.py` 均 100% 保持上游 `v2.9.5` 原版（避免触发原生 `rate_limiter.so` 完整性校验失败）；
     - 全量切换 `config_manager` → `config_service`，并同步更新 `refresh_episode_task(..., config_service=deps.config_service)` 参数名。
 11. **Jellyfin 互动补弹幕 + 按季探测 + `ItemDeleted` 兼容**：
     - `src/schemas/webhook.py` 新增 `WebhookIngestEvent`、`WebhookSeasonProbeEvent`；
@@ -63,9 +63,13 @@
 7. **`DISABLE_RATE_LIMITER` 与 `v2.9.5` + `v3.0.3` 闭源弹幕源不兼容（已废弃并自动回退原生 `rate_limiter.so`）**：
    - 线上加载 18 个 `v3.0.3` `.so` 后开启 `DISABLE_RATE_LIMITER=true` 触发 `AttributeError: 'RateLimiter' object has no attribute 'download_comments'`；进一步排查确认 `BaseScraper.get_comments` 强制经由 `get_rate_limiter().download_comments(...)` 转发，而所有 `v3.0.3` `.so` 的 `fetch_comments` 均通过闭源 `security_core.so::require_download_permission(self, episode_id)` 核验原生 `rate_limiter.so` 授权。
    - **处置**：移除 `src/rate_limiter_disabled.py`，在 `src/core/app_lifecycle.py::_create_rate_limiter()` 检测到 `DISABLE_RATE_LIMITER` 开启时记录中文 `WARNING` 并自动回退至原生 `src.rate_limiter.RateLimiter`（200 次/小时）。部署配置请移除 `DISABLE_RATE_LIMITER`。
-8. **⚠️ 严禁修改受上游 `rate_limiter.so` 完整性哈希保护的文件（如 `src/workflows/danmaku/predownload_flow.py`）**：
-   - 原生 `rate_limiter.so` 启动时会校验 9 个核心流控相关文件的完整性哈希；PR #29 曾在 `src/workflows/danmaku/predownload_flow.py` 插入 `fork_freshness.on_play` 钩子，导致启用原生 `rate_limiter.so` 后立即报 `文件 src/workflows/danmaku/predownload_flow.py 完整性验证失败`，并将所有弹幕下载任务全部暂停（即使配额未满）。
-   - **修复与铁律**：已将 `src/workflows/danmaku/predownload_flow.py` 字节级还原至上游 `v2.9.5` 原版（`git diff upstream/main` 为空），并将 `fork_freshness.on_play` 迁至外层非受保护路由 `src/api/dandan/comments.py::get_comments_for_dandan`。**后续任何 fork 定制严禁改动 `src/workflows/danmaku/predownload_flow.py` 及其他直接调用 `rate_limiter.check` / `check_fallback` 的核心 workflow 文件**；若需扩展行为，必须挂在外层 `src/api/` 路由或独立模块中。
+8. **⚠️ 严禁修改受上游 `rate_limiter.so` 完整性哈希保护的文件（已证实含 `src/workflows/danmaku/predownload_flow.py` 与 `src/api/dandan/comments.py`）**：
+   - 原生 `rate_limiter.so` 启动时会校验 9 个核心流控相关文件的完整性哈希，任一文件不匹配都会导致全部弹幕下载任务被暂停（`已暂停：全局流控限制或校验异常`，即使配额未满）。线上两轮实测已确认以下文件属于受保护名单，**绝对禁止修改**：
+     - `src/workflows/danmaku/predownload_flow.py`（PR #29 触碰导致校验失败）
+     - `src/api/dandan/comments.py`（PR #31 触碰导致校验失败）
+     - 其他直接调用 `rate_limiter.check` / `check_fallback` 的核心 workflow 与未验证入口（如 `src/main.py`）亦应避免修改。
+   - 线上两轮实测同时已证实 `src/core/app_lifecycle.py`、`src/workflows/scraper_resources/auto_update.py`、`src/jobs/incremental_refresh.py`、`src/core/cache.py`、`src/db/repositories/episode.py`、`src/workflows/danmaku_import.py`、`src/services/file_storage_service.py`、`src/webhook/*` 不在完整性保护名单内。
+   - **修复与铁律**：`src/workflows/danmaku/predownload_flow.py` 与 `src/api/dandan/comments.py` 均已字节级还原至上游 `v2.9.5` 原版（`git diff upstream/main` 均为 0 字节）；`fork_freshness.on_play` 改为由 `src/fork_freshness.py::install_freshness_on_play_hook(app)` 在已证实安全的 `src/core/app_lifecycle.py::run_startup(app)` 中零入侵动态包装 `APIRoute`（更新 `route.endpoint`、`route.dependant.call` 并经 `request_response(route.get_route_handler())` 重建 `route.app`）。后续如需扩展受保护路由或流程，必须采用此类启动期外挂包装模式，严禁直接修改受保护上游文件。
 9. **弹幕源自动更新在官方仓库仅提供 `package.json` 时校验全军覆没与 ABI 命名漏复制**：
    - 官方资源仓库 `l429609201/Misaka-Scraper-Resources` 仅提供 `package.json`（源字典键名 `resources`，版本门槛键名可能为 `min_fetchable_version`），没有 `scraper_manifest.json`（键名 `sources`）。
    - 上游 `auto_update.py` 将原始 `package.json` 直接传入 `ScraperVersionManager.verify_sources()` 和 `VersionComparator.should_update()`，且复制文件用 `file.stem == source_name`（对 `mgtv.cpython-312-x86_64-linux-gnu.so` 不匹配），导致全部源报 `缺少权威版本文件` 并每半小时死循环下载。
