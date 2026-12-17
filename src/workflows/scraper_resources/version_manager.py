@@ -6,7 +6,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from src._version import APP_VERSION
 from src.services.file_storage_service import get_file_storage_service
+from src.services.scraper_manager import _version_satisfies
 
 logger = logging.getLogger(__name__)
 
@@ -304,13 +306,121 @@ class ScraperVersionManager:
         return manifest
 
     @staticmethod
+    def normalize_manifest(
+        manifest: Optional[Dict[str, Any]],
+        *,
+        scrapers_dir: Optional[Path] = None,
+        default_branch: str = "main",
+    ) -> Optional[Dict[str, Any]]:
+        """将远程或本地 manifest（兼容 sources 与 resources）归一化为权威清单格式。
+
+        why：官方资源仓库仅提供 package.json（键名为 resources，版本约束可能写作
+        min_fetchable_version），而本地权威文件 scraper_manifest.json 使用 sources
+        与 min_server_version。统一在此归一化可避免自动更新、版本比较、备份恢复
+        各自解析导致字段错配或校验全军覆没。
+
+        本方法绝不弱化校验：不会为未在清单中声明的二进制自动建条目，也不会从磁盘
+        文件实算期望哈希。
+
+        Args:
+            manifest: 原始 manifest 或 package.json 字典
+            scrapers_dir: 可选二进制目录，存在时仅为清单内已声明源补齐 filename/size/arch
+            default_branch: 未声明 branch 时的默认分支名
+
+        Returns:
+            归一化后的权威 manifest 字典；若入参不是合法清单（缺少 sources/resources 字典）返回 None
+        """
+        if not isinstance(manifest, dict):
+            return None
+
+        raw_sources = manifest.get("sources")
+        if not isinstance(raw_sources, dict) or (
+            not raw_sources and isinstance(manifest.get("resources"), dict)
+        ):
+            raw_sources = manifest.get("resources")
+        if not isinstance(raw_sources, dict):
+            return None
+
+        platform_key = ScraperVersionManager.get_platform_key()
+        raw_platform = manifest.get("platform")
+        if isinstance(raw_platform, str) and "-" in raw_platform:
+            resolved_platform = raw_platform
+        else:
+            resolved_platform = ScraperVersionManager.normalize_platform_key(
+                raw_platform if isinstance(raw_platform, str) else None,
+                manifest.get("arch") or manifest.get("type"),
+            ) or platform_key
+
+        min_server_version = (
+            manifest.get("min_server_version")
+            or manifest.get("min_fetchable_version")
+            or manifest.get("minServerVersion")
+        )
+
+        normalized: Dict[str, Any] = {
+            "version": manifest.get("version", "unknown"),
+            "updated_at": manifest.get("updated_at") or datetime.now().isoformat(),
+            "min_server_version": min_server_version,
+            "platform": resolved_platform,
+            "branch": manifest.get("branch") or default_branch,
+            "sources": {},
+        }
+
+        for scraper_name, info in raw_sources.items():
+            if not isinstance(info, dict):
+                continue
+            entry: Dict[str, Any] = {}
+            if "version" in info:
+                entry["version"] = info.get("version")
+
+            # 单源最低服务端版本为可选字段：仅在显式声明非空值时写入，避免写入 None
+            src_min_ver = info.get("min_server_version") or info.get("min_fetchable_version")
+            if src_min_ver is not None:
+                entry["min_server_version"] = src_min_ver
+
+            hashes = info.get("hashes")
+            if isinstance(hashes, dict) and hashes:
+                entry["hashes"] = dict(hashes)
+            elif info.get("hash"):
+                entry["hash"] = info["hash"]
+
+            files = info.get("files")
+            if isinstance(files, dict) and files:
+                entry["files"] = dict(files)
+
+            for meta_key in ("filename", "size", "arch"):
+                if info.get(meta_key) is not None:
+                    entry[meta_key] = info[meta_key]
+
+            normalized["sources"][scraper_name] = entry
+
+        if scrapers_dir is not None:
+            fs = get_file_storage_service()
+            if fs.resource_exists(scrapers_dir):
+                for file_path in sorted(fs.resource_iterdir(scrapers_dir)):
+                    if not ScraperVersionManager.is_scraper_binary(file_path):
+                        continue
+                    scraper_name = file_path.name.split('.')[0]
+                    if scraper_name not in normalized["sources"]:
+                        continue
+                    entry = normalized["sources"][scraper_name]
+                    entry["filename"] = file_path.name
+                    entry["size"] = fs.resource_stat(file_path).st_size
+                    detected_arch = fs.detect_binary_arch(file_path)
+                    if detected_arch:
+                        entry["arch"] = detected_arch
+
+        return normalized
+
+    @staticmethod
     def verify_sources(
         directory: Path,
         manifest: Optional[Dict[str, Any]],
     ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
         """以版本文件列表为基准，逐个校验目录内的弹幕源二进制。
 
-        校验项：在列表内 / 有版本号 / 有本平台期望哈希 / 架构一致 / 哈希一致。
+        校验项：在列表内 / 有版本号 / 满足最低服务端版本 / 有本平台期望哈希 / 架构一致 / 哈希一致。
+        自动兼容权威清单（sources）与远程 package.json（resources）格式。
 
         Returns:
             (通过校验的 {源名: 条目}, 未通过的 {源名: 原因})
@@ -318,7 +428,8 @@ class ScraperVersionManager:
         fs = get_file_storage_service()
         platform_key = ScraperVersionManager.get_platform_key()
         expected_arch = ScraperVersionManager.normalize_arch(platform_key)
-        sources = manifest.get("sources") if isinstance(manifest, dict) else None
+        normalized = ScraperVersionManager.normalize_manifest(manifest, scrapers_dir=directory)
+        sources = normalized.get("sources") if isinstance(normalized, dict) else None
 
         valid: Dict[str, Dict[str, Any]] = {}
         rejected: Dict[str, str] = {}
@@ -342,6 +453,15 @@ class ScraperVersionManager:
             if not isinstance(version, str) or not version.strip():
                 rejected[name] = "版本文件中缺少该源的版本号"
                 continue
+
+            src_min_ver = entry.get("min_server_version")
+            if src_min_ver is not None:
+                if not isinstance(src_min_ver, str) or not src_min_ver.strip():
+                    rejected[name] = "版本文件中该源的 min_server_version 格式非法"
+                    continue
+                if not _version_satisfies(APP_VERSION, src_min_ver):
+                    rejected[name] = f"要求服务器版本 >= {src_min_ver}，当前 {APP_VERSION}"
+                    continue
 
             hashes = entry.get("hashes")
             expected_hash = hashes.get(platform_key) if isinstance(hashes, dict) else None
@@ -376,19 +496,20 @@ class ScraperVersionManager:
         manifest: Optional[Dict[str, Any]],
         directory: Path,
     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, str]]:
-        """生成权威文件前的最终校验：只保留通过校验的源。
+        """生成权威文件前的最终校验：归一化清单并只保留通过校验的源。
 
-        至少一个源通过才返回可保存的 manifest；一个都没有则返回 None（调用方不得生成）。
+        至少一个源通过才返回可保存的权威 manifest；一个都没有则返回 None（调用方不得生成）。
         """
-        valid, rejected = ScraperVersionManager.verify_sources(directory, manifest)
+        normalized = ScraperVersionManager.normalize_manifest(manifest, scrapers_dir=directory)
+        valid, rejected = ScraperVersionManager.verify_sources(directory, normalized)
         for name, reason in rejected.items():
             logger.error(f"弹幕源 {name} 校验未通过，不写入权威文件：{reason}")
 
-        if not valid:
+        if not valid or normalized is None:
             logger.error(f"{directory} 内没有任何弹幕源通过校验，不生成权威版本文件")
             return None, rejected
 
-        result = dict(manifest or {})
+        result = dict(normalized)
         result["sources"] = valid
         return result, rejected
 
@@ -522,10 +643,15 @@ class ScraperVersionManager:
         if not manifest:
             return {}
 
-        key = platform_key or manifest.get("platform") or ScraperVersionManager.get_platform_key()
+        normalized = ScraperVersionManager.normalize_manifest(manifest)
+        sources = (normalized or manifest).get("sources") or {}
+        manifest_platform = (normalized or manifest).get("platform")
+        if not isinstance(manifest_platform, str) or "-" not in manifest_platform:
+            manifest_platform = None
+        key = platform_key or manifest_platform or ScraperVersionManager.get_platform_key()
         result: Dict[str, str] = {}
 
-        for scraper_name, entry in (manifest.get("sources") or {}).items():
+        for scraper_name, entry in sources.items():
             if not isinstance(entry, dict):
                 continue
 
@@ -547,8 +673,10 @@ class ScraperVersionManager:
         if not manifest:
             return {}
 
+        normalized = ScraperVersionManager.normalize_manifest(manifest)
+        sources = (normalized or manifest).get("sources") or {}
         result: Dict[str, str] = {}
-        for scraper_name, entry in (manifest.get("sources") or {}).items():
+        for scraper_name, entry in sources.items():
             if isinstance(entry, dict) and entry.get("version"):
                 result[scraper_name] = entry["version"]
         return result

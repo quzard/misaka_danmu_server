@@ -50,7 +50,7 @@ class ExternalCalendarQueryRepository:
             "imageUrl": row.imageUrl,
             "episodeCount": row.episodeCount,
             "latestEpisodeIndex": row.latestEpisodeIndex,
-            "rating": row.rating,
+            "rating": float(row.rating) if row.rating is not None else None,
             "airWeekday": row.airWeekday,
             "airTime": row.airTime,
             "bangumiId": row.bangumiId,

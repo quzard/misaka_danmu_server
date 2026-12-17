@@ -100,17 +100,6 @@ async def predownload_next_episode_flow(
         当前分集 ID，如果成功提交预下载任务；否则 None
     """
     try:
-        # fork 扩展：播放这一集时顺带刷新下一集的弹幕，见 src/fork_freshness.py
-        from src.fork_freshness import on_play
-        await on_play(
-            current_episode_id,
-            get_database_service()._session_factory,
-            task_manager,
-            scraper_manager,
-            rate_limiter,
-            config_service,
-        )
-
         # 1. 检查配置: 是否启用预下载
         predownload_enabled = (await config_service.get("preDownloadNextEpisodeEnabled", "false")).lower() == 'true'
         if not predownload_enabled:

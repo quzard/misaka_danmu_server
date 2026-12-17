@@ -5,6 +5,7 @@ JSON序列化工具
 """
 
 import json
+from decimal import Decimal
 from typing import Any
 
 
@@ -38,9 +39,13 @@ def convert_to_serializable(obj: Any) -> Any:
         {'user': {'name': 'Alice', 'age': 30}, 'items': [{'name': 'Alice', 'age': 30}]}
     """
     if hasattr(obj, 'model_dump'):
-        return obj.model_dump()
+        return convert_to_serializable(obj.model_dump())
     elif hasattr(obj, 'dict'):
-        return obj.dict()
+        return convert_to_serializable(obj.dict())
+    elif isinstance(obj, Decimal):
+        if not obj.is_finite():
+            return None
+        return int(obj) if obj.as_tuple().exponent >= 0 else float(obj)
     elif isinstance(obj, dict):
         return {k: convert_to_serializable(v) for k, v in obj.items()}
     elif isinstance(obj, list):

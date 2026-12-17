@@ -17,7 +17,7 @@ import logging
 from datetime import timedelta
 from typing import Any, Optional, List
 
-from src.core.cache import AsyncCacheBackend
+from src.core.cache import AsyncCacheBackend, dumps_cache_json
 from src.core.timezone import get_now
 from src.db.repositories.cache import CacheRepository
 
@@ -60,7 +60,7 @@ class DatabaseBackend(AsyncCacheBackend):
         full_key = self._make_key(region, key)
         if ttl <= 0:
             ttl = 86400 * 365  # 不过期则设为 1 年
-        json_value = json.dumps(value, ensure_ascii=False)
+        json_value = dumps_cache_json(value)
         expires_at = get_now() + timedelta(seconds=ttl)
         async with self._session_factory() as session:
             await CacheRepository(session).upsert(full_key, json_value, expires_at)

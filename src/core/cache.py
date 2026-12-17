@@ -23,9 +23,54 @@ import asyncio
 import hashlib
 import functools
 from abc import ABC, abstractmethod
+from datetime import date, datetime, time as dt_time, timedelta
+from decimal import Decimal
+from enum import Enum
+from pathlib import Path
 from typing import Any, Optional, List, Callable, Union
+from uuid import UUID
 
 logger = logging.getLogger(__name__)
+
+
+def cache_json_default(obj: Any) -> Any:
+    """缓存 JSON 序列化兜底转换器，安全处理数据库查询常见的非原生 JSON 类型。
+
+    why：SQLAlchemy 读取 MySQL/PostgreSQL DECIMAL/NUMERIC 列与聚合结果时默认返回
+    Decimal（如 external_calendar_item.rating），数据库缓存层若直接调用裸 json.dumps
+    会抛出 TypeError 并导致 L2 缓存落库失败。
+
+    转换规则（保持读取方数值/类型语义）：
+    - Decimal：有限整数刻度（exponent >= 0）转 int，小数刻度转 float，非有限值转 None
+    - datetime/date/time：转 ISO-8601 字符串
+    - timedelta：转总秒数 float
+    - UUID / Path：转字符串
+    - Enum：转 value
+    - set / frozenset：转 list
+    - 其他未知类型继续抛出 TypeError，避免将不可序列化对象静默损坏为 repr 字符串
+    """
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            return None
+        if obj.as_tuple().exponent >= 0:
+            return int(obj)
+        return float(obj)
+    if isinstance(obj, (datetime, date, dt_time)):
+        return obj.isoformat()
+    if isinstance(obj, timedelta):
+        return obj.total_seconds()
+    if isinstance(obj, (UUID, Path)):
+        return str(obj)
+    if isinstance(obj, Enum):
+        return obj.value
+    if isinstance(obj, (set, frozenset)):
+        return list(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def dumps_cache_json(value: Any) -> str:
+    """将缓存对象序列化为 JSON 文本，统一处理 Decimal 等数据库常见类型。"""
+    return json.dumps(value, ensure_ascii=False, default=cache_json_default)
 
 
 def _match_wildcard(pattern: str, text: str) -> bool:

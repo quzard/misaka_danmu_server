@@ -65,7 +65,11 @@ async def fetch_remote_manifest_info(
                     if response.status_code == 200:
                         manifest_data = response.json()
                         version = manifest_data.get("version", "unknown")
-                        min_server_version = manifest_data.get("min_server_version") or manifest_data.get("minServerVersion")
+                        min_server_version = (
+                            manifest_data.get("min_server_version")
+                            or manifest_data.get("min_fetchable_version")
+                            or manifest_data.get("minServerVersion")
+                        )
                         
                         logger.info(f"✓ 成功获取远程版本: {version} (文件: {filename}, 尝试 {attempt + 1}/{max_retries})")
                         

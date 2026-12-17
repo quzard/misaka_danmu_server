@@ -1,5 +1,4 @@
 """fork_tests 公共 pytest 配置：SQLite 兼容层、本地无 .so 替身与隔离测试环境。"""
-import importlib
 import sys
 import types
 from pathlib import Path
@@ -22,11 +21,59 @@ def _compile_big_integer_sqlite(element, compiler, **kw):
     return "INTEGER"
 
 
-# 本地源码运行环境缺少闭源 .so（仅 Docker 镜像内下载）时注入安全替身
+# 本地源码运行环境缺少闭源 .so（仅 Docker 镜像内下载）时注入轻量测试替身
 try:
     import src.rate_limiter  # noqa: F401
 except ImportError:
-    sys.modules["src.rate_limiter"] = importlib.import_module("src.rate_limiter_disabled")
+    _rl = types.ModuleType("src.rate_limiter")
+
+    class _RateLimitExceededError(Exception):
+        def __init__(self, message: str = "", retry_after_seconds: float = 0):
+            super().__init__(message or "Rate limit exceeded")
+            self.retry_after_seconds = retry_after_seconds
+
+    class _ConfigVerificationError(Exception):
+        pass
+
+    class _StubRateLimiter:
+        """本地无 rate_limiter.so 时的测试替身，保持与原生 RateLimiter 构造和接口兼容。"""
+
+        def __init__(self, database_service, scraper_manager):
+            self._db = database_service
+            self._scraper_manager = scraper_manager
+            self.enabled = True
+            self.global_limit = 200
+            self.global_period_seconds = 3600
+            self.fallback_limit = 50
+            self._verification_failed = False
+
+        async def check(self, provider_name: str) -> None:
+            return None
+
+        async def check_fallback(self, fallback_type: str, provider_name: str) -> None:
+            return None
+
+        async def acquire(self, provider_name: str, pool: str = "global") -> None:
+            return None
+
+        async def download_comments(
+            self, provider_name: str, episode_id: str, progress_callback=None, *, pool: str = "global"
+        ):
+            scraper = self._scraper_manager.get_scraper(provider_name) if self._scraper_manager else None
+            if scraper is None:
+                return None
+            return await scraper.fetch_comments(episode_id, progress_callback=progress_callback)
+
+        async def get_global_limit_status(self):
+            return False, 0.0
+
+        def get_status(self):
+            return {"enabled": self.enabled, "globalUsed": 0, "globalLimit": self.global_limit}
+
+    _rl.RateLimitExceededError = _RateLimitExceededError
+    _rl.ConfigVerificationError = _ConfigVerificationError
+    _rl.RateLimiter = _StubRateLimiter
+    sys.modules["src.rate_limiter"] = _rl
 
 try:
     import src.security_core  # noqa: F401
