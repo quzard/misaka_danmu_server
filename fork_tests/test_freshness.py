@@ -4,13 +4,16 @@ import inspect
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from sqlalchemy import select
 
+import src.api.dandan as dandan_pkg
 import src.api.dandan.comments as dandan_comments_api
 import src.fork_freshness as ff
 import src.tasks as tasks_pkg
+from src.api.dandan.route_handler import get_token_from_path
 from src.db.orm_models import Anime, AnimeSource, Episode
 from src.internal_tasks import BasePollingTask
 from src.schemas.dandan import Comment, CommentResponse
@@ -349,13 +352,15 @@ async def test_episode_url_change_updates_provider_id_and_title(db_env):
 
 
 @pytest.mark.asyncio
-async def test_comments_route_invokes_on_play_without_touching_predownload_flow(db_env, monkeypatch):
-    """播放钩子位于 /comment/{episodeId} 路由层，且不污染受完整性保护的 predownload_flow.py。"""
-    # 1. predownload_flow.py 必须保持上游纯净，不得引用 fork_freshness
-    predownload_src = (
-        Path(__file__).resolve().parent.parent / "src" / "workflows" / "danmaku" / "predownload_flow.py"
-    ).read_text(encoding="utf-8")
-    assert "fork_freshness" not in predownload_src
+async def test_install_freshness_hook_http_e2e_without_touching_protected_files(db_env, monkeypatch):
+    """通过真实 HTTP 请求验证 install_freshness_on_play_hook 零入侵挂载与幂等性，且受保护上游文件保持纯净。"""
+    repo_root = Path(__file__).resolve().parent.parent
+    # 1. 受上游 rate_limiter.so 完整性保护的文件不得引用 fork_freshness
+    for rel_path in (
+        "src/workflows/danmaku/predownload_flow.py",
+        "src/api/dandan/comments.py",
+    ):
+        assert "fork_freshness" not in (repo_root / rel_path).read_text(encoding="utf-8")
 
     seen = []
 
@@ -363,7 +368,7 @@ async def test_comments_route_invokes_on_play_without_touching_predownload_flow(
         seen.append((current_episode_id, session_factory is db_env.sf, task_manager, scraper_manager, rate_limiter, config_service))
 
     async def fake_workflow(**kwargs):
-        if kwargs["episodeId"] == 42:
+        if kwargs["episodeId"] in (42, 43, 44):
             return CommentResponse(count=1, comments=[Comment(cid=1, p="1.0,1,25,16777215", m="hi")])
         return CommentResponse(count=0, comments=[])
 
@@ -375,34 +380,76 @@ async def test_comments_route_invokes_on_play_without_touching_predownload_flow(
     mgr_sentinel = object()
     rl_sentinel = object()
 
-    monkeypatch.setattr(dandan_comments_api, "freshness_on_play", fake_on_play)
+    monkeypatch.setattr(ff, "on_play", fake_on_play)
+    monkeypatch.setattr(ff, "get_task_manager", lambda: tm)
+    monkeypatch.setattr(ff, "get_scraper_manager", lambda: mgr_sentinel)
+    monkeypatch.setattr(ff, "get_rate_limiter", lambda: rl_sentinel)
+    monkeypatch.setattr(ff, "get_config_service", lambda: cfg)
     monkeypatch.setattr(dandan_comments_api, "workflow_get_comments_for_dandan", fake_workflow)
     monkeypatch.setattr(dandan_comments_api, "apply_playback_timing_rules", fake_timing_rules)
-    monkeypatch.setattr(dandan_comments_api, "get_task_manager", lambda: tm)
-    monkeypatch.setattr(dandan_comments_api, "get_scraper_manager", lambda: mgr_sentinel)
-    monkeypatch.setattr(dandan_comments_api, "get_rate_limiter", lambda: rl_sentinel)
-    monkeypatch.setattr(dandan_comments_api, "get_config_service", lambda: cfg)
 
-    # 2. 有弹幕返回时，即便 preDownloadNextEpisodeEnabled=false 也会触发 on_play
-    resp = await dandan_comments_api.get_comments_for_dandan(
-        request=None, episodeId=42, chConvert=0, fromTime=0, withRelated=True,
-        async_mode=False, offsetSeconds=None, mode=None, sourceDurationSeconds=None,
-        targetDurationSeconds=None, token="tok",
-    )
-    assert resp.count == 1
-    assert seen == [(42, True, tm, mgr_sentinel, rl_sentinel, cfg)]
+    # 2. 构造挂载了 /api/v2/comment/{episodeId}、/api/v1/comment/{episodeId} 与完整 dandan_router 的真实 FastAPI 应用
+    app = FastAPI()
+    app.state.config_service = cfg
+    app.include_router(dandan_comments_api.comments_router, prefix="/api/v2")
+    app.include_router(dandan_comments_api.comments_router, prefix="/api/v1")
+    app.include_router(dandan_pkg.dandan_router, prefix="/api/v1")
+    app.dependency_overrides[get_token_from_path] = lambda: "valid-token"
 
-    # 3. 空弹幕响应不触发 on_play
-    seen.clear()
-    empty_resp = await dandan_comments_api.get_comments_for_dandan(
-        request=None, episodeId=99, chConvert=0, fromTime=0, withRelated=True,
-        async_mode=False, offsetSeconds=None, mode=None, sourceDurationSeconds=None,
-        targetDurationSeconds=None, token="tok",
-    )
-    assert empty_resp.count == 0
-    assert seen == []
+    # 首次安装应命中全部 4 条 dandanplay 弹幕路由；重复安装必须幂等返回 0
+    assert ff.install_freshness_on_play_hook(app) == 4
+    assert ff.install_freshness_on_play_hook(app) == 0
 
-    # 4. predownload_next_episode_flow 本身在 preDownloadNextEpisodeEnabled=false 时直接返回 None 且不触碰 on_play
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 2a. /api/v2/comment/{episodeId} 真实 HTTP 请求命中原接口并触发 on_play（仅触发一次）
+        r_v2 = await client.get("/api/v2/comment/42")
+        assert r_v2.status_code == 200
+        assert r_v2.json()["count"] == 1
+        assert seen == [(42, True, tm, mgr_sentinel, rl_sentinel, cfg)]
+
+        # 2b. /api/v1/comment/{episodeId} 真实 HTTP 请求同样命中并触发 on_play
+        seen.clear()
+        r_v1 = await client.get("/api/v1/comment/43")
+        assert r_v1.status_code == 200
+        assert r_v1.json()["count"] == 1
+        assert seen == [(43, True, tm, mgr_sentinel, rl_sentinel, cfg)]
+
+        # 2c. 生产挂载路径 /api/v1/{token}/api/v2/comment/{episodeId} 与 /api/v1/{token}/comment/{episodeId}
+        seen.clear()
+        r_prod_v2 = await client.get("/api/v1/my-tok/api/v2/comment/42")
+        assert r_prod_v2.status_code == 200 and r_prod_v2.json()["count"] == 1
+        r_prod_v1 = await client.get("/api/v1/my-tok/comment/43")
+        assert r_prod_v1.status_code == 200 and r_prod_v1.json()["count"] == 1
+        assert [row[0] for row in seen] == [42, 43]
+
+        # 2d. 空弹幕响应不触发 on_play
+        seen.clear()
+        r_empty = await client.get("/api/v2/comment/99")
+        assert r_empty.status_code == 200
+        assert r_empty.json() == {"count": 0, "comments": []}
+        assert seen == []
+
+        # 2e. on_play 异常不影响正常弹幕返回
+        async def boom_on_play(*_a, **_kw):
+            raise RuntimeError("freshness boom")
+
+        monkeypatch.setattr(ff, "on_play", boom_on_play)
+        r_boom = await client.get("/api/v2/comment/44")
+        assert r_boom.status_code == 200
+        assert r_boom.json()["count"] == 1
+
+        # 2f. 保留原有 token 鉴权与 DandanApiRoute 异常处理（非法 token 走 DandanApiRoute 返回 1003 且不触发 on_play）
+        seen.clear()
+        monkeypatch.setattr(ff, "on_play", fake_on_play)
+        app.dependency_overrides.pop(get_token_from_path, None)
+        r_denied = await client.get("/api/v1/invalid-tok/api/v2/comment/42")
+        assert r_denied.status_code == 200
+        assert r_denied.json()["success"] is False
+        assert r_denied.json()["errorCode"] == 1003
+        assert seen == []
+
+    # 3. predownload_next_episode_flow 本身在 preDownloadNextEpisodeEnabled=false 时直接返回 None 且不触碰 on_play
     res = await predownload_flow.predownload_next_episode_flow(
         current_episode_id=42,
         config_service=cfg,

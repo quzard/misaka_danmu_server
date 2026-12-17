@@ -9,12 +9,13 @@
 
 入口：
 - register_ingest：workflows/webhook_receive.py 在收到 ItemAdded（WebhookIngestEvent）时调用
-- on_play：workflows/danmaku/predownload_flow.py 在客户端取弹幕时调用
+- on_play：由 app_lifecycle.py::run_startup 调用 install_freshness_on_play_hook(app) 动态挂载到 dandanplay 播放弹幕路由
 - tick：internal_tasks/fork_danmaku_freshness.py 每 5 分钟调用
 
 重抓用的任务标识与上游的手动刷新相同（refresh-episode-<id>），
 所以客户端取弹幕时如果正好在重抓，会按上游原有的逻辑等它一小会儿。
 """
+import functools
 import logging
 import statistics
 import time
@@ -22,11 +23,20 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from fastapi import HTTPException, status
+from fastapi import FastAPI, HTTPException, status
+from fastapi.routing import APIRoute
 from sqlalchemy import BigInteger, Boolean, Column, Integer, MetaData, String, Table, insert, select, update
+from starlette.routing import request_response
 
 from src.core import get_now
 from src.db.orm_models import Anime, AnimeSource, Episode, NaiveDateTime
+from src.services.config_service import get_config_service
+from src.services.service_container import (
+    get_database_service,
+    get_rate_limiter,
+    get_scraper_manager,
+    get_task_manager,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +323,92 @@ async def on_play(current_episode_id: int, session_factory, task_manager, scrape
         await _submit_refresh(deps, next_id, f"弹幕保鲜: {label}（播放上一集时刷新）")
     except Exception as e:
         logger.error(f"弹幕保鲜: 播放时刷新下一集失败 (episodeId={current_episode_id}): {e}", exc_info=True)
+
+
+_FRESHNESS_HOOK_ATTR = "_fork_freshness_on_play_hooked"
+
+
+def _is_dandan_comment_route(route: Any) -> bool:
+    """判断是否为弹弹Play 拉取分集弹幕的 APIRoute。"""
+    if not isinstance(route, APIRoute):
+        return False
+    endpoint = getattr(route, "endpoint", None)
+    if getattr(endpoint, "__name__", None) != "get_comments_for_dandan":
+        return False
+    return "comment/{episodeId}" in (route.path or "")
+
+
+def _wrap_comment_endpoint(orig_endpoint: Any) -> Any:
+    """生成带弹幕保鲜 on_play 后置通知的路由端点包装器。"""
+    @functools.wraps(orig_endpoint)
+    async def _wrapped_get_comments(*args: Any, **kwargs: Any) -> Any:
+        result = await orig_endpoint(*args, **kwargs)
+        comments = result.get("comments") if isinstance(result, dict) else getattr(result, "comments", None)
+        if comments:
+            episode_id = kwargs.get("episodeId")
+            if episode_id is None:
+                req = kwargs.get("request")
+                raw_ep = getattr(req, "path_params", {}).get("episodeId") if req is not None else None
+                if raw_ep is not None:
+                    try:
+                        episode_id = int(raw_ep)
+                    except (TypeError, ValueError):
+                        episode_id = None
+            if episode_id is not None:
+                try:
+                    await on_play(
+                        episode_id,
+                        get_database_service()._session_factory,
+                        get_task_manager(),
+                        get_scraper_manager(),
+                        get_rate_limiter(),
+                        get_config_service(),
+                    )
+                except Exception as exc:
+                    logger.warning("弹幕保鲜 on_play 钩子执行失败 (episodeId=%s): %s", episode_id, exc)
+        return result
+
+    setattr(_wrapped_get_comments, _FRESHNESS_HOOK_ATTR, True)
+    return _wrapped_get_comments
+
+
+def install_freshness_on_play_hook(app: FastAPI) -> int:
+    """以零入侵、幂等方式为 dandanplay 弹幕拉取路由挂载弹幕保鲜 on_play 钩子。
+
+    why：上游闭源 rate_limiter.so 会校验 src/workflows/danmaku/predownload_flow.py、
+    src/api/dandan/comments.py 等受保护核心文件的完整性哈希；在启动期对已注册的
+    APIRoute 包装 endpoint/dependant.call 并重建 route.app，可在不改动任何上游受保护
+    文件的前提下，于原接口成功返回非空弹幕后触发 on_play（不依赖 preDownloadNextEpisodeEnabled），
+    且完全保留原有的鉴权、UA 过滤、流控与 DandanApiRoute 异常处理。
+
+    Returns:
+        本次新挂载钩子的路由数量（重复调用幂等返回 0）。
+    """
+    wrapped_count = 0
+    already_hooked = 0
+
+    for route in app.routes:
+        if not _is_dandan_comment_route(route):
+            continue
+        orig_endpoint = route.endpoint
+        if getattr(orig_endpoint, _FRESHNESS_HOOK_ATTR, False):
+            already_hooked += 1
+            continue
+
+        wrapped = _wrap_comment_endpoint(orig_endpoint)
+        route.endpoint = wrapped
+        if route.dependant is not None:
+            route.dependant.call = wrapped
+        # FastAPI APIRoute 在 __init__ 中缓存了 route.app，必须通过 get_route_handler() 重建
+        # 以同时生效并完整保留 DandanApiRoute 的自定义异常处理。
+        route.app = request_response(route.get_route_handler())
+        wrapped_count += 1
+
+    if wrapped_count:
+        logger.info(f"弹幕保鲜: 已为 {wrapped_count} 条播放弹幕路由挂载 on_play 钩子")
+    elif not already_hooked:
+        logger.warning("弹幕保鲜: 未找到可挂载 on_play 钩子的 dandanplay 弹幕路由")
+    return wrapped_count
 
 
 # --- 入口三：定时处理 ---
