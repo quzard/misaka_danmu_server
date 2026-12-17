@@ -1,8 +1,9 @@
 """数据一致性、原子文件替换、自动更新防护与无流控开关回归测试（v2.9.5）。"""
 import io
+import logging
 import os
 import shutil
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,10 +12,10 @@ from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from src.core.timezone import get_now
+from src.core import app_lifecycle
 from src.db import database
-from src.db.orm_models import Anime, AnimeSource, Config, Episode, RateLimitState
-from src.rate_limiter_disabled import RateLimiter as DisabledRateLimiter
+from src.db.orm_models import Anime, AnimeSource, Config, Episode
+import src.rate_limiter as rate_limiter_mod
 from src.schemas.control.reassociation import EpisodeResolution, ProviderResolution, ReassociationResolveRequest
 from src.schemas.import_schemas import DanmakuEpisodeCreate
 from src.services.file_storage_service import FileStorageService
@@ -291,45 +292,50 @@ async def _async_val(val):
     return val
 
 
-@pytest.mark.asyncio
-async def test_disabled_rate_limiter_contract(db_env):
-    limiter = DisabledRateLimiter(db_env.db, None)
-    assert limiter.enabled is False
-    assert limiter.global_limit == 10000
-    assert limiter.global_period_seconds == 3600
-    assert limiter.fallback_limit == 50
-    assert limiter._verification_failed is False
+def test_disable_rate_limiter_deprecated_falls_back_to_native(monkeypatch, caplog):
+    assert not (Path(__file__).resolve().parent.parent / "src" / "rate_limiter_disabled.py").exists()
+    assert app_lifecycle.RateLimiter is rate_limiter_mod.RateLimiter
 
-    await limiter.check("bilibili")
-    assert limiter.get_status() == {"enabled": False, "globalUsed": 1, "globalLimit": 10000}
+    created_calls = []
 
-    # 状态检查哨兵不增加计数
-    await limiter.check("__control_api_status_check__")
-    await limiter.check("__ui_status_check__")
-    assert limiter.get_status()["globalUsed"] == 1
+    class _SpyNativeRateLimiter:
+        def __init__(self, database_service, scraper_manager):
+            self.database_service = database_service
+            self.scraper_manager = scraper_manager
+            created_calls.append((database_service, scraper_manager))
 
-    await limiter.check_fallback("search", "tencent")
-    async with db_env.sf() as s:
-        states = {r.providerName: r for r in (await s.execute(select(RateLimitState))).scalars().all()}
-    assert states["bilibili"].requestCount == 1
-    assert states["__global__"].requestCount == 1
-    assert states["__fallback_search__"].requestCount == 1
-    assert states["tencent"].requestCount == 1
+    monkeypatch.setattr(app_lifecycle, "RateLimiter", _SpyNativeRateLimiter)
+    db_sentinel = object()
+    scraper_sentinel = object()
 
-    # 过期周期后下次 check 重置全部计数
-    async with db_env.sf() as s:
-        g = await s.get(RateLimitState, "__global__")
-        g.lastResetTime = get_now() - timedelta(seconds=3601)
-        await s.commit()
+    # 1. DISABLE_RATE_LIMITER 开启时，必须打印废弃 WARNING 并回退至原生 RateLimiter
+    for truthy in ("true", "1", "yes", "ON"):
+        created_calls.clear()
+        caplog.clear()
+        monkeypatch.setenv("DISABLE_RATE_LIMITER", truthy)
+        with caplog.at_level(logging.WARNING, logger=app_lifecycle.logger.name):
+            limiter = app_lifecycle._create_rate_limiter(db_sentinel, scraper_sentinel)
+        assert isinstance(limiter, _SpyNativeRateLimiter)
+        assert created_calls == [(db_sentinel, scraper_sentinel)]
+        warning_text = "\n".join(r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+        assert "DISABLE_RATE_LIMITER" in warning_text
+        assert "rate_limiter.so" in warning_text
+        assert "security_core.so" in warning_text
+        assert "200" in warning_text
 
-    await limiter.check("iqiyi")
-    async with db_env.sf() as s:
-        states_after = {r.providerName: r for r in (await s.execute(select(RateLimitState))).scalars().all()}
-    assert states_after["bilibili"].requestCount == 0
-    assert states_after["iqiyi"].requestCount == 1
-    assert states_after["__global__"].requestCount == 1
-    assert limiter.get_status()["globalUsed"] == 1
-    assert await limiter.get_global_limit_status() == (False, 0.0)
+    # 2. DISABLE_RATE_LIMITER 未设置或为 false 时，直接构造原生 RateLimiter 且不打废弃告警
+    for falsy in (None, "", "false", "0"):
+        created_calls.clear()
+        caplog.clear()
+        if falsy is None:
+            monkeypatch.delenv("DISABLE_RATE_LIMITER", raising=False)
+        else:
+            monkeypatch.setenv("DISABLE_RATE_LIMITER", falsy)
+        with caplog.at_level(logging.WARNING, logger=app_lifecycle.logger.name):
+            limiter = app_lifecycle._create_rate_limiter(db_sentinel, scraper_sentinel)
+        assert isinstance(limiter, _SpyNativeRateLimiter)
+        assert created_calls == [(db_sentinel, scraper_sentinel)]
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
 def test_get_connect_args_asyncmy_compatibility(monkeypatch):

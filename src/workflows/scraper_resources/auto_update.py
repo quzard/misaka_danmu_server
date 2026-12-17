@@ -28,7 +28,11 @@ from src.utils.runtime.docker_utils import is_docker_socket_available, is_runnin
 from src.workflows.scraper_resources.remote_manifest import fetch_remote_manifest_dict
 from src.workflows.scraper_resources.deployment import should_restart_for_deployment
 from src.workflows.scraper_resources.executor import _get_temp_download_base_dir
-from src.workflows.scraper_resources.resources import verify_scraper_package, resource_version_cache
+from src.workflows.scraper_resources.resources import (
+    check_scraper_compat_in_dir,
+    verify_scraper_package,
+    resource_version_cache,
+)
 from src._version import APP_VERSION
 from src.services.scraper_manager import _version_satisfies
 # 自动更新与手动下载共享服务，不再依赖 HTTP 路由模块。
@@ -260,7 +264,8 @@ async def scraper_auto_update_handler(app: FastAPI) -> None:
         logger.debug("无法获取远程 manifest 信息，跳过更新")
         return
 
-    remote_version = ScraperVersionManager.get_version_from_manifest(manifest_data)
+    normalized_manifest = ScraperVersionManager.normalize_manifest(manifest_data)
+    remote_version = ScraperVersionManager.get_version_from_manifest(normalized_manifest or manifest_data)
     if not remote_version:
         logger.debug("远程 manifest 中没有版本号")
         return
@@ -269,7 +274,12 @@ async def scraper_auto_update_handler(app: FastAPI) -> None:
     # why：两个字段语义相同，远端包可能只写其中之一。手动下载路径已做双字段兜底，
     # 此处若只读 min_server_version，包只写 min_fetchable_version 时校验会误放行，
     # 一路下载备份重启后才发现所有源都不满足版本 → 源全部加载失败。
-    remote_min_server = manifest_data.get("min_server_version") or manifest_data.get("min_fetchable_version")
+    remote_min_server = (
+        (normalized_manifest or {}).get("min_server_version")
+        or manifest_data.get("min_server_version")
+        or manifest_data.get("min_fetchable_version")
+        or manifest_data.get("minServerVersion")
+    )
     if remote_min_server:
         if not _version_satisfies(APP_VERSION, remote_min_server):
             logger.warning(
@@ -281,25 +291,36 @@ async def scraper_auto_update_handler(app: FastAPI) -> None:
     scrapers_dir = _get_scrapers_dir()
 
     # 版本状态预校（代替时间冷却）：若备份目录已经是目标版本，说明上一轮已下载/上传好，
-    # 只是尚未重启生效（如上次重启失败）。此时不重复下载，直接触发重启让备份生效即可。
-    # why：以“版本状态”而非“时间”决策，既避免重复下载重启循环，又不会误伤正常更新。
-    # fork: 没有 Docker 套接字时这条路只能每轮打警告；交给下面的正常更新（原子替换，可重入）
-    if _verify_backup_version(remote_version) and is_docker_socket_available() and is_running_in_docker():
-        await _restart_to_apply_backup(config_service, remote_version)
-        return
+    # 只是尚未重启生效（如上次重启失败或无 Docker 套接字）。此时不重复下载；
+    # 若备份内容与远程存在哈希差异（如测试通道同版本号热更新），则继续走下载更新。
+    if _verify_backup_version(remote_version):
+        backup_manifest = ScraperVersionManager.load_manifest(_get_backup_dir_path())
+        has_backup_hash_diff = (
+            bool(backup_manifest and normalized_manifest)
+            and VersionComparator._diff_by_hash(backup_manifest, normalized_manifest)[0]
+        )
+        if not has_backup_hash_diff:
+            if is_docker_socket_available() and is_running_in_docker():
+                await _restart_to_apply_backup(config_service, remote_version)
+            else:
+                logger.info(
+                    f"备份目录已是目标版本 {remote_version}，等待手动重启容器后生效，跳过重复下载 "
+                    f"[版本状态] {_describe_version_state()}"
+                )
+            return
 
     # 统一前置校验：全量/增量共用同一判据——运行目录版本 vs 远程版本。
     # why：这是纯版本比较，不依赖下载结果，必须放在任何下载动作之前。
     # 此前全量模式把该校验放到"下载解压 + 写备份目录"之后，导致运行目录已是目标版本时
     # 仍每轮完整下载压缩包并改写备份目录，最后才判定"无需更新"→ 无限重复下载循环，
     # 且备份目录的改写属既成副作用无法回滚。
-    # 传入远程 manifest：版本号相同时继续按逐源哈希比对，
+    # 传入归一化远程 manifest：版本号相同时继续按逐源哈希比对，
     # 以支持版本号固定不变的测试通道（否则测试包更新永远不会被检出）。
     should_update, reason = VersionComparator.should_update(
         local_dir=scrapers_dir,
         remote_version=remote_version,
         remote_branch=None,
-        remote_manifest=manifest_data,
+        remote_manifest=normalized_manifest or manifest_data,
     )
 
     if not should_update:
@@ -463,7 +484,8 @@ async def _perform_update(
                         scrapers_dir=scrapers_dir,
                         headers=headers,
                         proxy=proxy_to_use,
-                        defer_overlay=need_defer  # 关键：有已加载的 .so 时延迟覆盖
+                        defer_overlay=need_defer,  # 关键：有已加载的 .so 时延迟覆盖
+                        remote_package_json=manifest_data,
                     )
 
                     if success:
@@ -504,114 +526,44 @@ async def _perform_update(
 
                         # ========== 校验通过，继续原有流程 ==========
                         release_version = asset_info['version'].lstrip('v')
-
-                        # 优先从解压后的 scraper_manifest.json 读取，回退到 package.json
-                        scrapers_versions = {}
-                        scrapers_hashes = {}
-                        local_package_file = scrapers_dir / "package.json"  # 提前定义，避免后续使用时未定义
-
-                        # 尝试从 manifest 读取（新架构）
-                        manifest = await asyncio.to_thread(ScraperVersionManager.load_manifest, scrapers_dir)
-                        if manifest and manifest.get("sources"):
-                            sources = manifest.get("sources", {})
-                            for scraper_name, info in sources.items():
-                                if isinstance(info, dict):
-                                    version = info.get("version")
-                                    if version:
-                                        scrapers_versions[scraper_name] = version
-                                    hash_value = info.get("hash")
-                                    if hash_value:
-                                        scrapers_hashes[scraper_name] = hash_value
-                            logger.info(f"从 scraper_manifest.json 读取: {len(scrapers_versions)} 个源版本")
-                        else:
-                            try:
-                                if get_file_storage_service().resource_exists(local_package_file):
-                                    package_content = json.loads(await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_read_text(local_package_file, *args, **kwargs)))
-                                    resources = package_content.get('resources', {})
-                                    for scraper_name, scraper_info in resources.items():
-                                        if isinstance(scraper_info, dict):
-                                            version = scraper_info.get('version')
-                                            if version:
-                                                scrapers_versions[scraper_name] = version
-                                            hashes = scraper_info.get('hashes', {})
-                                            if platform_key in hashes:
-                                                scrapers_hashes[scraper_name] = hashes[platform_key]
-                                    logger.info(f"从 package.json 读取（兼容模式）: {len(scrapers_versions)} 个源版本")
-                            except Exception as e:
-                                logger.warning(f"读取 package.json 中的源版本信息失败: {e}")
-
-                        # 从解压后的 manifest 读取全局版本限制字段（覆盖前读取）
-                        min_server_version = None
-                        try:
-                            existing_manifest = await asyncio.to_thread(
-                                ScraperVersionManager.load_manifest,
-                                scrapers_dir
-                            )
-                            if existing_manifest:
-                                min_server_version = existing_manifest.get('min_server_version')
-                        except Exception:
-                            pass
-
-                        # package.json 也可能携带版本限制字段作为兜底
-                        if get_file_storage_service().resource_exists(local_package_file) and not min_server_version:
-                            try:
-                                pkg = json.loads(await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_read_text(local_package_file, *args, **kwargs)))
-                                min_server_version = pkg.get('min_server_version') or pkg.get('min_fetchable_version')
-                            except Exception:
-                                pass
-
-                        # 构建 manifest 数据
-                        # why：用独立变量名而非复用 manifest_data——后者是函数入参持有的远程 manifest，
-                        # 逐文件下载模式（本 try 块之后）仍要读它的 resources。全量分支若在此之后
-                        # 抛异常被外层捕获并回退到逐文件模式，复用同名变量会让逐文件模式读到
-                        # 这份 resources 为空的本地 manifest，导致"manifest 中未找到弹幕源文件"。
-                        full_replace_manifest = {
-                            "version": release_version,
-                            "platform": platform_info['platform'],
-                            "arch": platform_info['arch'],
-                            "resources": {},  # 全量替换模式不需要详细的 resources
-                            "updated_at": datetime.now().isoformat()
-                        }
-
-                        # 添加各源的版本和哈希
-                        for scraper_name, version in scrapers_versions.items():
-                            full_replace_manifest["resources"][scraper_name] = {
-                                "version": version,
-                                "hashes": {
-                                    platform_key: scrapers_hashes.get(scraper_name, "")
-                                }
-                            }
-
-                        if min_server_version:
-                            full_replace_manifest['min_server_version'] = min_server_version
-
                         scrapers_dir = _get_scrapers_dir()
 
                         if need_defer:
                             # defer 模式：运行目录的 .so 尚未覆盖（仍是旧版），因此绝不能把新版本号
-                            # 写进运行目录的 manifest。
-                            # why：manifest 必须与同目录 .so 的实际版本保持一致。若提前写成新版，
-                            # 一旦此后重启失败或进程被杀，下一轮前置校验会读到"运行目录==远程版本"
-                            # 而判定无需更新，更新将静默卡死在旧版且永不重试（比重启循环更难发现）。
-                            # 新版本信息已由 _persist_new_version_to_backup 随 .so 一并写入备份目录，
-                            # 重启后由 scraper_manager 从备份恢复时一并生效。
-                            #
-                            # 同理不调用 backup_scrapers：它会先清空备份目录，再从运行目录复制 .so
-                            # （此刻是旧版）并复制运行目录的 manifest，等于把已落好的新版备份
-                            # 替换成"旧版 .so + 新版 manifest"的错配状态。
+                            # 写进运行目录的 manifest。新版本已由 _persist_new_version_to_backup
+                            # 随 .so 一并写入备份目录，重启前覆盖或重启后恢复时一并生效。
                             logger.info(
                                 f"defer 模式：跳过运行目录 manifest 写入与二次备份，"
                                 f"新版 {release_version} 已随 .so 持久化至备份目录"
                             )
                         else:
-                            # 热加载模式：运行目录的 .so 已被实际覆盖为新版，此时写入 manifest
-                            # 与其内容一致，再从运行目录备份也是正确的新版内容。
-                            await asyncio.to_thread(
-                                ScraperVersionManager.save_manifest,
-                                full_replace_manifest,  # 第一个参数：manifest 数据
-                                scrapers_dir    # 第二个参数：目标目录
+                            # 热加载模式：_download_and_extract_release 已生成并复制权威 scraper_manifest.json，
+                            # 仅在运行目录权威清单缺失或无效时才按归一化格式补建，避免写入 legacy resources 键覆盖权威文件。
+                            existing_manifest = await asyncio.to_thread(
+                                ScraperVersionManager.load_manifest,
+                                scrapers_dir
                             )
-                            logger.info(f"已更新 manifest: {len(scrapers_versions)} 个源版本, {len(scrapers_hashes)} 个哈希值")
+                            if not ScraperVersionManager.validate_manifest(existing_manifest):
+                                candidate_manifest = ScraperVersionManager.normalize_manifest(
+                                    manifest_data, scrapers_dir=scrapers_dir
+                                )
+                                if candidate_manifest:
+                                    candidate_manifest["version"] = release_version
+                                    candidate_manifest["updated_at"] = datetime.now().isoformat()
+                                verified_full_manifest, _ = await asyncio.to_thread(
+                                    ScraperVersionManager.finalize_verified_manifest,
+                                    candidate_manifest,
+                                    scrapers_dir,
+                                )
+                                if verified_full_manifest:
+                                    await asyncio.to_thread(
+                                        ScraperVersionManager.save_manifest,
+                                        verified_full_manifest,
+                                        scrapers_dir,
+                                    )
+                                    logger.info(
+                                        f"已补写权威 manifest: {len(verified_full_manifest.get('sources', {}))} 个源"
+                                    )
 
                             try:
                                 logger.info("正在备份全量替换的资源到持久化目录...")
@@ -690,13 +642,17 @@ async def _perform_update(
                                     logger.warning(f"重启容器失败: {result.get('message')}")
                                     logger.warning("⚠️ 请手动重启容器以加载新的弹幕源")
                             else:
-                                # 没有 Docker socket：提示手动重启
-                                # why：此处不调用 apply_deferred_overlay——覆盖后进程仍会长时间运行
-                                # （等用户手动重启），磁盘新二进制与内存旧模块不一致期间极易 segfault。
-                                # 备份目录已是新版，重启后由 load_and_sync_scrapers 从备份恢复即可。
+                                # 没有 Docker socket：通过原子替换（os.replace，不会截断已 mmap 的旧 inode）
+                                # 应用新版文件到运行目录并清理 .tmp_update，保持运行目录与备份目录一致，
+                                # 同时不执行进程内热加载（已加载的 .so 需重启进程生效），提示手动重启容器。
+                                try:
+                                    overlay_count = await asyncio.to_thread(apply_deferred_overlay, scrapers_dir)
+                                    logger.info(f"已通过原子替换应用 {overlay_count} 个新版文件到运行目录（等待手动重启生效）")
+                                except Exception as overlay_err:
+                                    logger.warning(f"应用新版文件到运行目录失败（备份目录已就绪，重启后将自动恢复）: {overlay_err}")
                                 logger.warning("未检测到 Docker socket")
-                                logger.warning(f"弹幕源全量替换完成: {local_version} -> {release_version}，新版本已部署到备份目录")
-                                logger.warning("⚠️ 请手动重启容器以加载新的弹幕源")
+                                logger.warning(f"弹幕源全量替换完成: {local_version} -> {release_version}，新版本已部署到运行目录与备份目录")
+                                logger.warning("⚠️ 请手动重启容器以加载新的弹幕源（.so 文件需要重启才能生效）")
                         else:
                             # 没有已加载的弹幕源，可以直接热加载
                             logger.info(f"部署策略: {deployment_strategy['reason']}")
@@ -723,8 +679,14 @@ async def _perform_update(
                 logger.warning("全量替换异常，回退到逐文件下载模式")
 
         # ========== 逐文件下载模式（默认）==========
-        # 获取资源列表
-        resources = manifest_data.get('resources', {})
+        # 归一化远程 manifest（同时兼容 package.json 的 resources 与 scraper_manifest.json 的 sources）
+        normalized_remote = ScraperVersionManager.normalize_manifest(manifest_data)
+        resources = (
+            (normalized_remote or {}).get("sources")
+            or manifest_data.get("resources")
+            or manifest_data.get("sources")
+            or {}
+        )
         if not resources:
             logger.warning("manifest 中未找到弹幕源文件")
             return
@@ -735,6 +697,8 @@ async def _perform_update(
         failed_downloads = []
         versions_data = {}
         hashes_data = {}
+        verified_manifest: Optional[Dict[str, Any]] = None
+        valid_sources: Dict[str, Dict[str, Any]] = {}
 
         # 创建临时下载目录（与手动下载保持一致）
         # fork: 先清掉上次异常退出可能留下的 auto_update* 临时目录（finally 在进程崩溃时不会执行）
@@ -785,44 +749,72 @@ async def _perform_update(
 
             logger.info(f"临时目录下载完成: 下载 {download_count} 个, 跳过 {skip_count} 个")
 
-            # 统一校验流程：先在临时目录校验，通过后再写入运行目录
+            # 统一校验流程：先归一化远程清单并在临时目录完成完整校验（列表/版本/最低版本/平台哈希/架构/SHA-256），
+            # 通过后再写入运行目录
             logger.info("正在校验下载的文件...")
-            valid_sources, rejected_sources = await asyncio.to_thread(
-                ScraperVersionManager.verify_sources,
+            verified_manifest, rejected_sources = await asyncio.to_thread(
+                ScraperVersionManager.finalize_verified_manifest,
+                manifest_data,
                 temp_dir,
-                manifest_data
             )
-            
+
+            # 二进制类属性 min_server_version 细粒度兼容校验（与手动下载路径对齐）
+            if verified_manifest is not None:
+                compat_errors = await check_scraper_compat_in_dir(temp_dir)
+                for bad_name, req_ver in compat_errors.items():
+                    if bad_name in verified_manifest.get("sources", {}):
+                        verified_manifest["sources"].pop(bad_name, None)
+                    rejected_sources[bad_name] = f"要求服务器版本 >= {req_ver}，当前 {APP_VERSION}"
+
+            valid_sources = (verified_manifest or {}).get("sources") or {}
+
             if rejected_sources:
                 for name, reason in rejected_sources.items():
                     logger.error(f"弹幕源 {name} 校验未通过: {reason}")
-            
-            if not valid_sources:
+
+            if not valid_sources or verified_manifest is None:
                 logger.error("临时目录中没有任何弹幕源通过校验，中止更新")
                 return
-            
+
             logger.info(f"校验通过: {len(valid_sources)} 个源，拒绝 {len(rejected_sources)} 个源")
 
-            # 从临时目录复制到运行目录（只复制通过校验的）
+            # 从临时目录复制到运行目录（只复制通过校验的，使用原子替换防 SIGBUS）
             scrapers_dir = _get_scrapers_dir()
-            logger.info(f"将已校验的文件复制到运行目录...")
+            fs = get_file_storage_service()
+            fs.resource_mkdir(scrapers_dir, parents=True, exist_ok=True)
+            logger.info("将已校验的文件复制到运行目录...")
             copied_count = 0
-            for source_name in valid_sources.keys():
-                for file in get_file_storage_service().resource_iterdir(temp_dir):
-                    if file.suffix in ('.so', '.pyd') and file.stem == source_name:
-                        await asyncio.to_thread(get_file_storage_service().resource_copy2, file, scrapers_dir / file.name)
-                        copied_count += 1
-                        break
+            for file in sorted(fs.resource_iterdir(temp_dir)):
+                if not ScraperVersionManager.is_scraper_binary(file):
+                    continue
+                source_name = file.name.split(".")[0]
+                if source_name not in valid_sources:
+                    continue
+                # 清理同源不同 ABI 命名的旧二进制，避免目录内同时存在两个版本的同源 .so
+                for existing_file in list(fs.resource_iterdir(scrapers_dir)):
+                    if (
+                        ScraperVersionManager.is_scraper_binary(existing_file)
+                        and existing_file.name.split(".")[0] == source_name
+                        and existing_file.name != file.name
+                    ):
+                        fs.resource_unlink(existing_file, missing_ok=True)
+                await asyncio.to_thread(fs.resource_copy2, file, scrapers_dir / file.name)
+                copied_count += 1
             logger.info(f"已复制 {copied_count} 个已校验文件到运行目录")
 
-            # 保存 manifest 到运行目录（只保留通过校验的源）
-            verified_manifest = dict(manifest_data)
+            # 保存权威 scraper_manifest.json 到运行目录（仅保留通过校验的源，不含 legacy resources 键）
+            verified_manifest = dict(verified_manifest)
             verified_manifest["sources"] = valid_sources
+            verified_manifest["updated_at"] = datetime.now().isoformat()
             await asyncio.to_thread(
                 ScraperVersionManager.save_manifest,
                 verified_manifest,
-                scrapers_dir
+                scrapers_dir,
             )
+            for legacy_name in ("package.json", "versions.json"):
+                legacy_path = scrapers_dir / legacy_name
+                if fs.resource_exists(legacy_path):
+                    fs.resource_unlink(legacy_path, missing_ok=True)
 
         finally:
             # 清理临时目录
@@ -846,19 +838,18 @@ async def _perform_update(
         if not is_first_download:
             try:
                 logger.info("正在备份新下载的资源到持久化目录...")
-                # 非首次下载时，传入新版本信息以保存到备份目录
-                # 注意：backup_scrapers 接受的是 package_data，需要从 manifest_data 转换
-                # 或者直接构造一个简单的 package_data
+                # 非首次下载时，传入已校验的权威清单信息以同步落盘到备份目录，保证两目录一致
+                verified_versions = {k: v for k, v in versions_data.items() if k in valid_sources}
+                verified_hashes = {k: v for k, v in hashes_data.items() if k in valid_sources}
                 package_data_for_backup = {
-                    "version": manifest_data.get("version", "unknown"),
-                    "min_server_version": manifest_data.get("min_server_version"),
-                    "resources": manifest_data.get("resources", {}),
-                    "updated_at": manifest_data.get("updated_at")
+                    "version": verified_manifest.get("version", remote_version),
+                    "min_server_version": verified_manifest.get("min_server_version"),
+                    "updated_at": verified_manifest.get("updated_at"),
                 }
                 await backup_scrapers(
                     SystemUser(),
-                    new_versions_data=versions_data,
-                    new_hashes_data=hashes_data,
+                    new_versions_data=verified_versions,
+                    new_hashes_data=verified_hashes,
                     package_data=package_data_for_backup
                 )
                 # 校验备份目录版本号是否已更新为远程版本（确认落盘成功）
@@ -969,9 +960,10 @@ async def _download_single_scraper(
         filename = Path(file_path).name
         target_path = scrapers_dir / filename
 
-        # 获取远程文件的哈希值
+        # 获取远程文件的哈希值（兼容 hashes[platform_key] 与单数 hash）
         remote_hashes = scraper_info.get('hashes', {})
-        remote_hash = remote_hashes.get(platform_key)
+        remote_hash = remote_hashes.get(platform_key) if isinstance(remote_hashes, dict) else None
+        remote_hash = remote_hash or scraper_info.get('hash')
 
         # 检查是否需要下载（从 manifest 读取本地哈希）
         if remote_hash:

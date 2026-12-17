@@ -11,8 +11,14 @@
   - 海报按内容 SHA-256 + WebP 去重（`src/workflows/image_download.py`）；
   - `FileStorageService.resource_copy2` 原子替换（防 SIGBUS）及异常临时文件清理；
   - 弹幕源自动更新无 Docker socket 跳过重启与遗留 `auto_update*` 目录清理；
-  - 无流控开关 `DISABLE_RATE_LIMITER`（`src/rate_limiter_disabled.py`）基于 `DatabaseService.rate_limit` Repository 的计数、哨兵豁免与周期重置契约。
-- `test_freshness.py`：弹幕保鲜（`src/fork_freshness.py`）、播放钩子（`src/workflows/danmaku/predownload_flow.py`）、内置轮询自动发现（`src/internal_tasks/fork_danmaku_freshness.py`）、`refresh_episode_task(..., config_service=...)` 签名一致，以及分集 URL 变更联动更新 `providerEpisodeId` 和标题（`src/db/repositories/episode.py`）。
+  - `DISABLE_RATE_LIMITER` 废弃告警与原生 `src.rate_limiter.RateLimiter` 自动回退契约；
+  - `asyncmy 0.3.0` 公钥获取兼容及 `connect_args` 透传。
+- `test_v295_fixes.py`：v2.9.5 线上实测 4 个上游 Bug 回归用例：
+  - 弹幕源自动更新对远程 `package.json`（`resources` 键）的归一化、严格校验（哈希/架构/最低版本）、ABI 命名 `.so` 部署与运行/备份目录清单一致；
+  - `IncrementalRefreshJob` 阶段 A 调用 `SubscriptionScanJob` 签名对齐；
+  - `/api/ui/task-status/live` 鉴权与前端 `useTaskStatusSSE.js` Bearer 头及 401 熔断；
+  - 外部日历 `DECIMAL` 评分读取与 `CacheService` / `DatabaseBackend` / `CacheRepository` 的 `Decimal` 等数据库类型 JSON 序列化。
+- `test_freshness.py`：弹幕保鲜（`src/fork_freshness.py`）、`/comment/{episodeId}` 路由层播放钩子（`src/api/dandan/comments.py`，确保不修改受上游 `rate_limiter.so` 完整性保护的 `src/workflows/danmaku/predownload_flow.py`）、内置轮询自动发现（`src/internal_tasks/fork_danmaku_freshness.py`）、`refresh_episode_task(..., config_service=...)` 签名一致，以及分集 URL 变更联动更新 `providerEpisodeId` 和标题（`src/db/repositories/episode.py`）。
 
 ## 运行方式
 
@@ -22,4 +28,4 @@
 pytest -v fork_tests
 ```
 
-在缺少闭源 `.so`（`rate_limiter.so`、`security_core.so`）的本地源码环境中，`fork_tests/conftest.py` 会自动注入 `rate_limiter_disabled` 与轻量安全替身，并在内存/临时目录下完成隔离测试。
+在缺少闭源 `.so`（`rate_limiter.so`、`security_core.so`）的本地源码环境中，`fork_tests/conftest.py` 会自动注入轻量测试替身，并在内存/临时目录下完成隔离测试。

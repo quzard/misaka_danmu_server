@@ -619,7 +619,7 @@ class ExternalCalendarRepository(BaseRepository[ExternalCalendarItem]):
                 "bangumiId": item.bangumiId,
                 "traktId": item.traktId,
                 "tmdbId": item.tmdbId,
-                "rating": item.rating,
+                "rating": float(item.rating) if item.rating is not None else None,
                 "titleZh": item.titleZh,
                 "titleEn": item.titleEn,
                 "titleJp": item.titleJp,

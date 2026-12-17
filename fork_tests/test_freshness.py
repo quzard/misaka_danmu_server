@@ -2,15 +2,18 @@
 import asyncio
 import inspect
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
 
+import src.api.dandan.comments as dandan_comments_api
 import src.fork_freshness as ff
 import src.tasks as tasks_pkg
 from src.db.orm_models import Anime, AnimeSource, Episode
 from src.internal_tasks import BasePollingTask
+from src.schemas.dandan import Comment, CommentResponse
 from src.workflows.danmaku import predownload_flow
 
 T0 = datetime(2026, 9, 29, 19, 0, 0)
@@ -346,16 +349,60 @@ async def test_episode_url_change_updates_provider_id_and_title(db_env):
 
 
 @pytest.mark.asyncio
-async def test_predownload_flow_invokes_on_play_even_when_predownload_disabled(db_env, monkeypatch):
+async def test_comments_route_invokes_on_play_without_touching_predownload_flow(db_env, monkeypatch):
+    """播放钩子位于 /comment/{episodeId} 路由层，且不污染受完整性保护的 predownload_flow.py。"""
+    # 1. predownload_flow.py 必须保持上游纯净，不得引用 fork_freshness
+    predownload_src = (
+        Path(__file__).resolve().parent.parent / "src" / "workflows" / "danmaku" / "predownload_flow.py"
+    ).read_text(encoding="utf-8")
+    assert "fork_freshness" not in predownload_src
+
     seen = []
 
     async def fake_on_play(current_episode_id, session_factory, task_manager, scraper_manager, rate_limiter, config_service):
-        seen.append((current_episode_id, session_factory is db_env.sf, config_service))
+        seen.append((current_episode_id, session_factory is db_env.sf, task_manager, scraper_manager, rate_limiter, config_service))
 
-    monkeypatch.setattr(ff, "on_play", fake_on_play)
-    cfg = FakeConfig({"preDownloadNextEpisodeEnabled": "false"})
+    async def fake_workflow(**kwargs):
+        if kwargs["episodeId"] == 42:
+            return CommentResponse(count=1, comments=[Comment(cid=1, p="1.0,1,25,16777215", m="hi")])
+        return CommentResponse(count=0, comments=[])
+
+    async def fake_timing_rules(result, *_a, **_kw):
+        return result
+
     tm = FakeTaskManager()
+    cfg = FakeConfig({"preDownloadNextEpisodeEnabled": "false"})
+    mgr_sentinel = object()
+    rl_sentinel = object()
 
+    monkeypatch.setattr(dandan_comments_api, "freshness_on_play", fake_on_play)
+    monkeypatch.setattr(dandan_comments_api, "workflow_get_comments_for_dandan", fake_workflow)
+    monkeypatch.setattr(dandan_comments_api, "apply_playback_timing_rules", fake_timing_rules)
+    monkeypatch.setattr(dandan_comments_api, "get_task_manager", lambda: tm)
+    monkeypatch.setattr(dandan_comments_api, "get_scraper_manager", lambda: mgr_sentinel)
+    monkeypatch.setattr(dandan_comments_api, "get_rate_limiter", lambda: rl_sentinel)
+    monkeypatch.setattr(dandan_comments_api, "get_config_service", lambda: cfg)
+
+    # 2. 有弹幕返回时，即便 preDownloadNextEpisodeEnabled=false 也会触发 on_play
+    resp = await dandan_comments_api.get_comments_for_dandan(
+        request=None, episodeId=42, chConvert=0, fromTime=0, withRelated=True,
+        async_mode=False, offsetSeconds=None, mode=None, sourceDurationSeconds=None,
+        targetDurationSeconds=None, token="tok",
+    )
+    assert resp.count == 1
+    assert seen == [(42, True, tm, mgr_sentinel, rl_sentinel, cfg)]
+
+    # 3. 空弹幕响应不触发 on_play
+    seen.clear()
+    empty_resp = await dandan_comments_api.get_comments_for_dandan(
+        request=None, episodeId=99, chConvert=0, fromTime=0, withRelated=True,
+        async_mode=False, offsetSeconds=None, mode=None, sourceDurationSeconds=None,
+        targetDurationSeconds=None, token="tok",
+    )
+    assert empty_resp.count == 0
+    assert seen == []
+
+    # 4. predownload_next_episode_flow 本身在 preDownloadNextEpisodeEnabled=false 时直接返回 None 且不触碰 on_play
     res = await predownload_flow.predownload_next_episode_flow(
         current_episode_id=42,
         config_service=cfg,
@@ -364,7 +411,7 @@ async def test_predownload_flow_invokes_on_play_even_when_predownload_disabled(d
         rate_limiter=None,
     )
     assert res is None
-    assert seen == [(42, True, cfg)]
+    assert seen == []
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,7 @@ import secrets
 import logging
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 
@@ -73,7 +74,7 @@ from src.notification.events import EventContext, NotificationEvent, SystemEvent
 from src.utils.runtime.internal_polling import InternalPollingManager
 from src.core.proxy import init_proxy_middleware
 from src.utils.runtime.server_instance_id import generate_server_instance_id
-from src.rate_limiter_disabled import RateLimiter as DisabledRateLimiter
+from src.rate_limiter import RateLimiter
 from src.ai.ai_prompts import (
     DEFAULT_AI_MATCH_PROMPT, DEFAULT_AI_RECOGNITION_PROMPT,
     DEFAULT_AI_ALIAS_VALIDATION_PROMPT, DEFAULT_AI_ALIAS_EXPANSION_PROMPT,
@@ -124,6 +125,18 @@ SCHEDULED_JOB_CLASSES = (
     SubscriptionScanJob, AutoScrapeJob, WatchlistSyncJob,
     WebhookProcessorJob,
 )
+
+
+def _create_rate_limiter(database_service: Any, scraper_manager: Any) -> RateLimiter:
+    """初始化原生流控器；检测到已废弃的 DISABLE_RATE_LIMITER 时告警并自动回退。"""
+    disable_rate_limiter = os.getenv("DISABLE_RATE_LIMITER", "").strip().lower() in {"1", "true", "yes", "on"}
+    if disable_rate_limiter:
+        logger.warning(
+            "检测到 DISABLE_RATE_LIMITER 已开启，但 v2.9.5 与 v3.0.3 闭源弹幕源依赖原生 "
+            "rate_limiter.so 与 security_core.so 协同鉴权，DISABLE_RATE_LIMITER 已废弃并自动回退至原生 "
+            "RateLimiter（原生限额为 200 次/小时）。"
+        )
+    return RateLimiter(database_service, scraper_manager)
 
 
 def _ensure_required_directories():
@@ -297,13 +310,7 @@ async def run_startup(app: FastAPI):
         }
 
     # 初始化关键组件
-    disable_rate_limiter = os.getenv("DISABLE_RATE_LIMITER", "").strip().lower() in {"1", "true", "yes", "on"}
-    if disable_rate_limiter:
-        logger.warning("检测到 DISABLE_RATE_LIMITER 已开启，当前运行在无流控模式。")
-        app.state.rate_limiter = DisabledRateLimiter(database_service, app.state.scraper_manager)
-    else:
-        from src.rate_limiter import RateLimiter
-        app.state.rate_limiter = RateLimiter(database_service, app.state.scraper_manager)
+    app.state.rate_limiter = _create_rate_limiter(database_service, app.state.scraper_manager)
     init_rate_limiter(app.state.rate_limiter)  # C7：注册到服务容器
 
     app.state.task_manager = TaskManager(

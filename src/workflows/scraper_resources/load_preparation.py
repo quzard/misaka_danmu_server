@@ -174,7 +174,7 @@ class ScraperLoadPreparation:
             copied_to_run = 0
             for source_name in valid_sources.keys():
                 for file in self._fs.resource_iterdir(temp_dir):
-                    if ScraperVersionManager.is_scraper_binary(file) and file.stem == source_name:
+                    if ScraperVersionManager.is_scraper_binary(file) and file.name.split('.')[0] == source_name:
                         self._fs.resource_copy2(file, scrapers_dir / file.name)
                         copied_to_run += 1
                         break

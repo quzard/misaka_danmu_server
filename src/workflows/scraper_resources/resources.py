@@ -507,8 +507,12 @@ async def backup_scrapers(
             # 如果有新的 package_data，更新 manifest
             if package_data is not None:
                 manifest["version"] = package_data.get("version", manifest.get("version", "unknown"))
-                if package_data.get("min_server_version"):
-                    manifest["min_server_version"] = package_data["min_server_version"]
+                pkg_min_ver = (
+                    package_data.get("min_server_version")
+                    or package_data.get("min_fetchable_version")
+                )
+                if pkg_min_ver:
+                    manifest["min_server_version"] = pkg_min_ver
                 manifest["updated_at"] = datetime.now().isoformat()
 
             # 保存到备份目录
@@ -888,26 +892,19 @@ def _persist_new_version_to_backup(
             )
         manifest["updated_at"] = datetime.now().isoformat()
 
-        # 如果临时目录没有版本信息，使用远端 package.json 兜底
+        # 如果临时目录没有版本信息，使用远端 manifest/package.json 兜底（统一归一化，兼容 sources 与 resources）
         if remote_package_json and (not manifest.get("sources") or not manifest.get("min_server_version")):
-            if not manifest.get("min_server_version"):
-                manifest["min_server_version"] = remote_package_json.get("min_server_version")
-
-            # 从远端 package.json 提取各源版本信息
-            platform_key = get_platform_key()
-            for scraper_name, scraper_info in (remote_package_json.get("resources", {}) or {}).items():
-                if isinstance(scraper_info, dict):
-                    if scraper_name not in manifest["sources"]:
-                        manifest["sources"][scraper_name] = {}
-
-                    manifest["sources"][scraper_name]["version"] = scraper_info.get("version")
-
-                    # 提取哈希
-                    hashes = scraper_info.get("hashes", {})
-                    if platform_key in hashes:
-                        manifest["sources"][scraper_name]["hash"] = hashes[platform_key]
-
-            logger.info(f"全量包内无版本文件，已用远端 package.json 兜底生成 manifest（{len(manifest['sources'])} 个源）")
+            normalized_remote = ScraperVersionManager.normalize_manifest(
+                remote_package_json, scrapers_dir=extract_dir
+            )
+            if normalized_remote:
+                if not manifest.get("min_server_version"):
+                    manifest["min_server_version"] = normalized_remote.get("min_server_version")
+                if not manifest.get("sources"):
+                    manifest["sources"] = normalized_remote.get("sources", {})
+                logger.info(
+                    f"全量包内无版本文件，已用远端清单兜底生成 manifest（{len(manifest['sources'])} 个源）"
+                )
 
         # 列表内文件校验通过（至少一个）才生成权威文件，否则整包拒绝
         manifest, _ = ScraperVersionManager.finalize_verified_manifest(manifest, extract_dir)

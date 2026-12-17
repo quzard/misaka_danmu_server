@@ -17,14 +17,16 @@ class VersionComparator:
     
     @staticmethod
     def _collect_hashes(manifest: dict) -> dict:
-        """从 manifest 的 sources 中收集 {源名: 哈希} 映射。
+        """从 manifest 的 sources（兼容 package.json 的 resources）中收集 {源名: 哈希} 映射。
 
         manifest 的 hashes 是按平台分桶的（{platform: hash}），此处只取当前平台，
         跨平台哈希不参与比对（本机只可能部署本平台的二进制）。
         """
         platform_key = ScraperVersionManager.get_platform_key()
+        normalized = ScraperVersionManager.normalize_manifest(manifest)
+        sources = (normalized or manifest).get("sources") or {}
         result = {}
-        for name, entry in (manifest.get("sources") or {}).items():
+        for name, entry in sources.items():
             if not isinstance(entry, dict):
                 continue
             hashes = entry.get("hashes")
@@ -32,6 +34,8 @@ class VersionComparator:
                 value = hashes.get(platform_key)
             else:
                 value = hashes if isinstance(hashes, str) else None
+            if not value:
+                value = entry.get("hash")
             if value:
                 result[name] = value
         return result

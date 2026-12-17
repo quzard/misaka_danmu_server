@@ -11,7 +11,15 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 
 # 薄路由只依赖响应 Schema，不再导入已删除的数据库模型兼容层。
+from src.fork_freshness import on_play as freshness_on_play
 from src.schemas.dandan import comment as models
+from src.services.config_service import get_config_service
+from src.services.service_container import (
+    get_database_service,
+    get_rate_limiter,
+    get_scraper_manager,
+    get_task_manager,
+)
 from src.workflows.comments.danmaku_flow import get_comments_for_dandan as workflow_get_comments_for_dandan
 from src.workflows.comments.timing_rules import apply_playback_timing_rules
 from src.workflows.comments.danmaku_flow import scale_playback_response
@@ -94,6 +102,20 @@ async def get_comments_for_dandan(
         request=request,
         async_mode=async_mode
     )
+    # fork 扩展：播放这一集时顺带刷新下一集的弹幕（不依赖 preDownloadNextEpisodeEnabled）；
+    # 挂在路由层而非受上游 rate_limiter.so 完整性校验保护的 src/workflows/danmaku/predownload_flow.py。
+    if result and result.comments:
+        try:
+            await freshness_on_play(
+                episodeId,
+                get_database_service()._session_factory,
+                get_task_manager(),
+                get_scraper_manager(),
+                get_rate_limiter(),
+                get_config_service(),
+            )
+        except Exception as exc:
+            logger.warning("弹幕保鲜 on_play 钩子执行失败 (episodeId=%s): %s", episodeId, exc)
     try:
         if targetDurationSeconds is not None:
             if sourceDurationSeconds == targetDurationSeconds:

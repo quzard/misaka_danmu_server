@@ -190,8 +190,8 @@ class IncrementalRefreshJob(BaseJob):
                 # 将扫描阶段的 0-100 进度压缩到 0-5%，避免与后续阶段进度跳动
                 async def _scan_cb(p, desc):
                     await progress_callback(min(int(p) // 20, 4), desc)
-                scan_written = await scan_job._scan_due_targets(session, _scan_cb)
-                scan_imported = await scan_job._import_waiting_items(session, _scan_cb)
+                scan_written = await scan_job._scan_due_targets(_scan_cb)
+                scan_imported = await scan_job._import_waiting_items(_scan_cb)
             except Exception as e:
                 self.logger.error(f"阶段A 强标识订阅扫描/导入异常：{e}", exc_info=True)
 

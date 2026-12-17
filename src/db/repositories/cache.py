@@ -16,6 +16,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from ..orm_models import CacheData
 from .base import BaseRepository
+from src.core.cache import dumps_cache_json
 from src.core.timezone import get_now
 from src.schemas.dandan.constants import (
     EPISODE_MAPPING_CACHE_PREFIX,
@@ -43,7 +44,7 @@ class CacheRepository(BaseRepository[CacheData]):
         table = CacheData.__table__
         dialect = self._session.get_bind().dialect.name
         rows = [
-            {"cache_key": key, "cache_value": json.dumps(value, ensure_ascii=False),
+            {"cache_key": key, "cache_value": dumps_cache_json(value),
              "expires_at": now + timedelta(seconds=ttl if ttl > 0 else 86400 * 365)}
             for key, (value, ttl) in entries.items()
         ]
@@ -243,7 +244,7 @@ class CacheRepository(BaseRepository[CacheData]):
             value: 任意可 JSON 序列化的对象
             ttl_seconds: 相对存活秒数
         """
-        json_value = json.dumps(value, ensure_ascii=False)
+        json_value = dumps_cache_json(value)
         expires_at = get_now() + timedelta(seconds=ttl_seconds)
         await self.upsert(cache_key, json_value, expires_at)
 
